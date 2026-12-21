@@ -1807,8 +1807,15 @@ export function FlowSection() {
             accumulatedOutput += `→ Biblioteca carregada: ${res.libraryLoaded}\n`;
           }
           accumulatedOutput += `→ Config resolvida: daemon=${res.resolvedConfig.daemon || '(padrão)'} | network=${res.resolvedConfig.network || '(padrão)'} | service=${res.resolvedConfig.service || '(padrão)'}\n`;
-          if (res.dryRun && res.preview && res.preview.length > 0) {
-            accumulatedOutput += `→ Preview (${res.preview.length} msg):\n${JSON.stringify(res.preview.slice(0, 5), null, 2)}\n`;
+          if (res.preview && res.preview.length > 0) {
+            const label = res.dryRun ? 'Preview (Dry-Run)' : 'Mensagens enviadas';
+            accumulatedOutput += `→ ${label} (${res.preview.length} de ${res.sentCount}):\n`;
+            for (const msg of res.preview) {
+              accumulatedOutput += `  [Linha ${msg.line}] Subject: ${msg.subject}\n`;
+              for (const [tagId, tagObj] of Object.entries(msg.tags)) {
+                accumulatedOutput += `    tag ${tagId} (${tagObj.type}): ${tagObj.value}\n`;
+              }
+            }
           }
 
           const targetVar = node.outputVariableName?.trim();
@@ -2784,7 +2791,9 @@ export function FlowSection() {
                               {tibcoTemplates.find((t) => t.id === node.templateId)?.name || '(selecione template)'}
                             </div>
                             <div className="flow-node-meta">
-                              <span>{agent ? agent.name : 'Sem agente'}</span>
+                              <span>
+                                {agents.find((a) => a.id === node.selectedAgentId)?.name || 'Sem agente'}
+                              </span>
                               <span>{node.csvSource === 'path' ? 'CSV (servidor)' : 'CSV (conteúdo)'}</span>
                             </div>
                           </>

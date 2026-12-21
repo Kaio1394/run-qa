@@ -819,13 +819,14 @@ def execute_tibco_send(body):
                     "tags": resolved_tags,
                 })
 
+    preview = []
+    for item in prepared[:50]:
+        safe_tags = {}
+        for k, v in item["tags"].items():
+            safe_tags[k] = {"type": v["type"], "value": str(v["value"]).replace("\x01", "|")}
+        preview.append({"line": item["line"], "subject": item["subject"], "tags": safe_tags})
+
     if dry_run:
-        preview = []
-        for item in prepared[:50]:
-            safe_tags = {}
-            for k, v in item["tags"].items():
-                safe_tags[k] = {"type": v["type"], "value": str(v["value"]).replace("\x01", "|")}
-            preview.append({"line": item["line"], "subject": item["subject"], "tags": safe_tags})
         return 200, {
             "success": True,
             "dryRun": True,
@@ -847,6 +848,7 @@ def execute_tibco_send(body):
             "failedCount": 0,
             "libraryLoaded": loaded_path,
             "resolvedConfig": {"daemon": daemon, "network": network, "service": service},
+            "preview": preview,
             "message": "%d mensagem(ns) enviada(s) via TIBCO Rendezvous com sucesso." % sent,
         }
     except Exception as exc:
