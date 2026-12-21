@@ -13,8 +13,10 @@ Copie a pasta `backend-python` para o servidor (ex.: `/apps/backend-python`) e e
 
 ```bash
 cd /apps/backend-python
-bash install-linux.sh --port 8091 --jwt-secret "33f4dec8-d2a4-4362-8a7a-88a0dd9b8a04" --non-interactive
+bash install-linux.sh --port 8091 --jwt-secret "33f4dec8-d2a4-4362-8a7a-88a0dd9b8a04" --admin-user "admin" --admin-password "admin123" --non-interactive
 ```
+
+> **Segurança:** o cadastro público de usuários fica **desativado** por padrão. Na primeira inicialização, o backend cria automaticamente o usuário `ADMIN` (`admin` / `admin123`, ou os valores informados em `--admin-user` e `--admin-password`), e novos usuários são criados somente por um administrador após o login.
 
 ### Comandos úteis do serviço
 

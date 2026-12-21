@@ -63,23 +63,13 @@ class TestStdlibBackend(unittest.TestCase):
         self.assertEqual(data_h["status"], "UP")
 
     def test_full_bootstrap_auth_users_agents_workflows_and_executions(self):
-        # 1. Bootstrap status (empty DB)
+        # 1. Bootstrap status: public registration must be closed
         code, bs = self._req("GET", "/api/v1/auth/bootstrap-status")
         self.assertEqual(code, 200)
-        self.assertTrue(bs["firstUserBootstrap"])
-        self.assertTrue(bs["registrationOpen"])
+        self.assertFalse(bs["firstUserBootstrap"])
+        self.assertFalse(bs["registrationOpen"])
 
-        # 2. First register becomes ADMIN
-        code, admin_data = self._req(
-            "POST",
-            "/api/v1/auth/register",
-            body={"username": "admin_py", "password": "secret123", "fullName": "Admin Python"},
-        )
-        self.assertEqual(code, 201)
-        self.assertEqual(admin_data["user"]["role"], "ADMIN")
-        admin_token = admin_data["token"]
-
-        # 3. Second public register must be blocked (403)
+        # 2. Public register must be blocked (403)
         code, _ = self._req(
             "POST",
             "/api/v1/auth/register",
@@ -87,10 +77,20 @@ class TestStdlibBackend(unittest.TestCase):
         )
         self.assertEqual(code, 403)
 
+        # 3. Default seeded ADMIN can login
+        code, admin_data = self._req(
+            "POST",
+            "/api/v1/auth/login",
+            body={"username": "admin", "password": "admin123"},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(admin_data["user"]["role"], "ADMIN")
+        admin_token = admin_data["token"]
+
         # 4. /api/v1/me
         code, me = self._req("GET", "/api/v1/me", token=admin_token)
         self.assertEqual(code, 200)
-        self.assertEqual(me["username"], "admin_py")
+        self.assertEqual(me["username"], "admin")
 
         # 5. Admin creates COMMON user
         code, cu = self._req(
@@ -144,7 +144,7 @@ class TestStdlibBackend(unittest.TestCase):
         )
         self.assertEqual(code, 201)
         wf_id = wf["id"]
-        self.assertEqual(wf["createdBy"], "admin_py")
+        self.assertEqual(wf["createdBy"], "admin")
 
         code, wf_upd = self._req(
             "PUT",
@@ -164,7 +164,7 @@ class TestStdlibBackend(unittest.TestCase):
         )
         self.assertEqual(code, 201)
         ex_id = ex_start["id"]
-        self.assertEqual(ex_start["executedBy"], "admin_py")
+        self.assertEqual(ex_start["executedBy"], "admin")
 
         code, ex_fin = self._req(
             "PUT",
@@ -177,7 +177,7 @@ class TestStdlibBackend(unittest.TestCase):
 
         code, all_ex = self._req("GET", "/api/v1/executions", token=common_token)
         self.assertEqual(code, 200)
-        self.assertEqual(all_ex[0]["executedBy"], "admin_py")
+        self.assertEqual(all_ex[0]["executedBy"], "admin")
         self.assertEqual(all_ex[0]["workflowName"], "Fluxo Py Editado")
 
         # 10. Cleanup deletes

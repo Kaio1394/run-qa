@@ -11,6 +11,8 @@ DEFAULT_JWT_SECRET="33f4dec8-d2a4-4362-8a7a-88a0dd9b8a04"
 DEFAULT_JWT_ISSUER="run-qa-api"
 DEFAULT_CORS_ORIGINS="*"
 DEFAULT_REGISTRATION_ENABLED="false"
+DEFAULT_ADMIN_USER="admin"
+DEFAULT_ADMIN_PASSWORD="admin123"
 DEFAULT_SERVICE_NAME="run-qa-backend-python"
 DEFAULT_INSTALL_DIR="/opt/run-qa-backend-python"
 DEFAULT_RUN_USER="root"
@@ -20,6 +22,8 @@ JWT_SECRET="${JWT_SECRET:-$DEFAULT_JWT_SECRET}"
 JWT_ISSUER="${JWT_ISSUER:-$DEFAULT_JWT_ISSUER}"
 CORS_ORIGINS="${CORS_ORIGINS:-$DEFAULT_CORS_ORIGINS}"
 REGISTRATION_ENABLED="${REGISTRATION_ENABLED:-$DEFAULT_REGISTRATION_ENABLED}"
+ADMIN_USER="${ADMIN_USER:-$DEFAULT_ADMIN_USER}"
+ADMIN_PASSWORD="${ADMIN_PASSWORD:-$DEFAULT_ADMIN_PASSWORD}"
 SERVICE_NAME="${SERVICE_NAME:-$DEFAULT_SERVICE_NAME}"
 INSTALL_DIR="${INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
 RUN_USER="${RUN_USER:-$DEFAULT_RUN_USER}"
@@ -38,6 +42,8 @@ Opcoes:
   --jwt-issuer ISSUER      Issuer JWT (padrao: ${DEFAULT_JWT_ISSUER})
   --cors-origins ORIGINS   Origens CORS permitidas (padrao: ${DEFAULT_CORS_ORIGINS})
   --registration BOOL      Permite cadastro publico: true/false (padrao: ${DEFAULT_REGISTRATION_ENABLED})
+  --admin-user USER        Usuario ADMIN inicial criado na instalacao (padrao: ${DEFAULT_ADMIN_USER})
+  --admin-password PASS    Senha do usuario ADMIN inicial (padrao: ${DEFAULT_ADMIN_PASSWORD})
   --service-name NAME      Nome do servico systemd (padrao: ${DEFAULT_SERVICE_NAME})
   --install-dir DIR        Diretorio de instalacao (padrao: ${DEFAULT_INSTALL_DIR})
   --user USER              Usuario Linux que executara o servico (padrao: ${DEFAULT_RUN_USER})
@@ -57,6 +63,8 @@ while [[ $# -gt 0 ]]; do
     --jwt-issuer) JWT_ISSUER="$2"; shift 2 ;;
     --cors-origins) CORS_ORIGINS="$2"; shift 2 ;;
     --registration) REGISTRATION_ENABLED="$2"; shift 2 ;;
+    --admin-user) ADMIN_USER="$2"; shift 2 ;;
+    --admin-password) ADMIN_PASSWORD="$2"; shift 2 ;;
     --service-name) SERVICE_NAME="$2"; shift 2 ;;
     --install-dir) INSTALL_DIR="$2"; shift 2 ;;
     --user) RUN_USER="$2"; shift 2 ;;
@@ -113,6 +121,12 @@ if [[ "${NON_INTERACTIVE}" != "true" ]]; then
   read -r -p "CORS Origins [${CORS_ORIGINS}]: " input_cors
   CORS_ORIGINS="${input_cors:-$CORS_ORIGINS}"
 
+  read -r -p "Usuario ADMIN inicial [${ADMIN_USER}]: " input_admin_user
+  ADMIN_USER="${input_admin_user:-$ADMIN_USER}"
+
+  read -r -p "Senha ADMIN inicial [${ADMIN_PASSWORD}]: " input_admin_pass
+  ADMIN_PASSWORD="${input_admin_pass:-$ADMIN_PASSWORD}"
+
   read -r -p "Nome do servico systemd [${SERVICE_NAME}]: " input_svc
   SERVICE_NAME="${input_svc:-$SERVICE_NAME}"
 
@@ -141,6 +155,8 @@ JWT_EXPIRATION=86400000
 APP_CORS_ORIGINS=${CORS_ORIGINS}
 CORS_ORIGINS=${CORS_ORIGINS}
 APP_REGISTRATION_ENABLED=${REGISTRATION_ENABLED}
+APP_ADMIN_USERNAME=${ADMIN_USER}
+APP_ADMIN_PASSWORD=${ADMIN_PASSWORD}
 PYTHONUNBUFFERED=1
 EOF
 chmod 640 "${INSTALL_DIR}/environment"
@@ -203,6 +219,7 @@ echo " Run-QA Backend (Python 3.6+ Stdlib) instalado e ativo!"
 echo "=================================================================="
 echo " Servico     : ${SERVICE_NAME}"
 echo " Banco SQLite: ${INSTALL_DIR}/data/run_qa_db.sqlite"
+echo " Admin Inicial: ${ADMIN_USER} (cadastro publico desativado)"
 echo " URL Local   : http://127.0.0.1:${APP_PORT}"
 echo " URL Rede    : http://${HOST_IP}:${APP_PORT}"
 echo " Healthcheck : http://${HOST_IP}:${APP_PORT}/actuator/health"

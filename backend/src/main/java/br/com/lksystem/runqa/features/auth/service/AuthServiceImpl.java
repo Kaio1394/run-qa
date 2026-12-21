@@ -45,16 +45,13 @@ public class AuthServiceImpl implements AuthService {
     @Override
     @Transactional(readOnly = true)
     public BootstrapStatusDto getBootstrapStatus() {
-        boolean firstUserBootstrap = userRepository.count() == 0;
-        boolean registrationOpen = registrationEnabled || firstUserBootstrap;
-        return new BootstrapStatusDto(registrationOpen, firstUserBootstrap);
+        return new BootstrapStatusDto(registrationEnabled, false);
     }
 
     @Override
     @Transactional
     public AuthResponseDto register(RegisterRequestDto request) {
-        boolean firstUserBootstrap = userRepository.count() == 0;
-        if (!registrationEnabled && !firstUserBootstrap) {
+        if (!registrationEnabled) {
             throw new ForbiddenOperationException(
                     messageSource.getMessage("exception.registration.closed", null, LocaleContextHolder.getLocale())
             );
@@ -75,7 +72,7 @@ public class AuthServiceImpl implements AuthService {
                 .username(normalizedUsername)
                 .password(passwordEncoder.encode(request.password()))
                 .fullName(fullName)
-                .role(firstUserBootstrap ? Role.ADMIN : Role.COMMON)
+                .role(Role.COMMON)
                 .active(true)
                 .build();
 

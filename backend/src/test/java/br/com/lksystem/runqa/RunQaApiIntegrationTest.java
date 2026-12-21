@@ -1,6 +1,7 @@
 package br.com.lksystem.runqa;
 
 import br.com.lksystem.runqa.features.agentapi.repository.AgentApiRepository;
+import br.com.lksystem.runqa.features.auth.config.DefaultAdminBootstrap;
 import br.com.lksystem.runqa.features.execution.repository.WorkflowExecutionRepository;
 import br.com.lksystem.runqa.features.user.repository.UserRepository;
 import br.com.lksystem.runqa.features.workflow.repository.WorkflowRepository;
@@ -48,6 +49,9 @@ class RunQaApiIntegrationTest {
     @Autowired
     private WorkflowExecutionRepository workflowExecutionRepository;
 
+    @Autowired
+    private DefaultAdminBootstrap defaultAdminBootstrap;
+
     @Test
     void shouldExposePublicVersion() throws Exception {
         mockMvc.perform(get("/api/v1/public/version"))
@@ -65,28 +69,15 @@ class RunQaApiIntegrationTest {
         userRepository.deleteAll();
         userRepository.flush();
 
+        // Seed default ADMIN user (simulates fresh install startup)
+        defaultAdminBootstrap.run(null);
+
         mockMvc.perform(get("/api/v1/auth/bootstrap-status"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.firstUserBootstrap").value(true))
-                .andExpect(jsonPath("$.registrationOpen").value(true));
+                .andExpect(jsonPath("$.firstUserBootstrap").value(false))
+                .andExpect(jsonPath("$.registrationOpen").value(false));
 
-        MvcResult adminRegister = mockMvc.perform(post("/api/v1/auth/register")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(Map.of(
-                                "username", "admin_qa",
-                                "password", "secret123",
-                                "fullName", "Admin QA"
-                        ))))
-                .andExpect(status().isCreated())
-                .andExpect(jsonPath("$.user.username").value("admin_qa"))
-                .andExpect(jsonPath("$.user.role").value("ADMIN"))
-                .andExpect(jsonPath("$.token").isNotEmpty())
-                .andReturn();
-
-        String adminToken = objectMapper.readTree(adminRegister.getResponse().getContentAsString())
-                .get("token").asText();
-
-        // Subsequent public registration must be blocked when app.registration.enabled=false
+        // Public registration must always be blocked when app.registration.enabled=false
         mockMvc.perform(post("/api/v1/auth/register")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.of(
@@ -95,11 +86,27 @@ class RunQaApiIntegrationTest {
                         ))))
                 .andExpect(status().isForbidden());
 
+        // Login with default seeded ADMIN
+        MvcResult adminLogin = mockMvc.perform(post("/api/v1/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "username", "admin",
+                                "password", "admin123"
+                        ))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.user.username").value("admin"))
+                .andExpect(jsonPath("$.user.role").value("ADMIN"))
+                .andExpect(jsonPath("$.token").isNotEmpty())
+                .andReturn();
+
+        String adminToken = objectMapper.readTree(adminLogin.getResponse().getContentAsString())
+                .get("token").asText();
+
         // /api/v1/me returns current admin
         mockMvc.perform(get("/api/v1/me")
                         .header("Authorization", "Bearer " + adminToken))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.username").value("admin_qa"))
+                .andExpect(jsonPath("$.username").value("admin"))
                 .andExpect(jsonPath("$.role").value("ADMIN"));
 
         // Admin creates COMMON user
@@ -211,7 +218,7 @@ class RunQaApiIntegrationTest {
                         ))))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.name").value("Fluxo QA Teste"))
-                .andExpect(jsonPath("$.createdBy").value("admin_qa"))
+                .andExpect(jsonPath("$.createdBy").value("admin"))
                 .andReturn();
 
         String workflowId = objectMapper.readTree(createdWorkflow.getResponse().getContentAsString())
@@ -241,7 +248,7 @@ class RunQaApiIntegrationTest {
                                 "workflowName", "Fluxo QA Atualizado"
                         ))))
                 .andExpect(status().isCreated())
-                .andExpect(jsonPath("$.executedBy").value("admin_qa"))
+                .andExpect(jsonPath("$.executedBy").value("admin"))
                 .andExpect(jsonPath("$.status").value("RUNNING"))
                 .andReturn();
 
@@ -263,7 +270,7 @@ class RunQaApiIntegrationTest {
                         .header("Authorization", "Bearer " + commonToken))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[0].workflowName").value("Fluxo QA Atualizado"))
-                .andExpect(jsonPath("$[0].executedBy").value("admin_qa"));
+                .andExpect(jsonPath("$[0].executedBy").value("admin"));
 
         mockMvc.perform(delete("/api/v1/workflows")
                         .header("Authorization", "Bearer " + adminToken)

@@ -71,6 +71,18 @@ def is_registration_enabled():
     return os.environ.get("APP_REGISTRATION_ENABLED", "false").strip().lower() == "true"
 
 
+def get_default_admin_username():
+    return (os.environ.get("APP_ADMIN_USERNAME") or "admin").strip() or "admin"
+
+
+def get_default_admin_password():
+    return os.environ.get("APP_ADMIN_PASSWORD") or "admin123"
+
+
+def get_default_admin_full_name():
+    return (os.environ.get("APP_ADMIN_FULL_NAME") or "Administrador").strip() or "Administrador"
+
+
 def now_iso():
     return datetime.datetime.now().isoformat()
 
@@ -176,6 +188,22 @@ def init_db():
         conn = sqlite3.connect(db_path)
         try:
             conn.executescript(SCHEMA_SQL)
+            count = conn.execute("SELECT COUNT(*) FROM tb_users").fetchone()[0]
+            if count == 0:
+                uid = str(uuid.uuid4())
+                ts = now_iso()
+                admin_user = get_default_admin_username()
+                admin_pass = get_default_admin_password()
+                admin_name = get_default_admin_full_name()
+                conn.execute(
+                    """
+                    INSERT INTO tb_users (id, username, password, full_name, role, active, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, 'ADMIN', 1, ?, ?)
+                    """,
+                    (uid, admin_user, hash_password(admin_pass), admin_name, ts, ts),
+                )
+                sys.stdout.write("[%s] Usuário ADMIN inicial criado: %s\n" % (ts, admin_user))
+                sys.stdout.flush()
             conn.commit()
         finally:
             conn.close()
@@ -376,16 +404,16 @@ def parse_port_opt(val):
 # Business Handlers
 # ---------------------------------------------------------------------------
 def handle_bootstrap_status():
-    with get_conn() as conn:
-        count = conn.execute("SELECT COUNT(*) FROM tb_users").fetchone()[0]
-    first_user = count == 0
     return 200, {
-        "registrationOpen": is_registration_enabled() or first_user,
-        "firstUserBootstrap": first_user,
+        "registrationOpen": is_registration_enabled(),
+        "firstUserBootstrap": False,
     }
 
 
 def handle_register(body):
+    if not is_registration_enabled():
+        raise ApiError(403, "O cadastro público está desativado. Solicite acesso a um administrador.")
+
     username = str(body.get("username") or "").strip()
     password = str(body.get("password") or "")
     full_name = body.get("fullName")
@@ -395,17 +423,12 @@ def handle_register(body):
         raise ApiError(400, "A senha deve ter pelo menos 6 caracteres.")
 
     with get_conn() as conn:
-        count = conn.execute("SELECT COUNT(*) FROM tb_users").fetchone()[0]
-        first_user = count == 0
-        if not is_registration_enabled() and not first_user:
-            raise ApiError(403, "O cadastro público está desativado. Solicite acesso a um administrador.")
-
         if conn.execute("SELECT id FROM tb_users WHERE username = ?", (username,)).fetchone():
             raise ApiError(409, "O nome de usuário '%s' já está em uso." % username)
 
         uid = str(uuid.uuid4())
         ts = now_iso()
-        role = "ADMIN" if first_user else "COMMON"
+        role = "COMMON"
         conn.execute(
             """
             INSERT INTO tb_users (id, username, password, full_name, role, active, created_at, updated_at)

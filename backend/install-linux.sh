@@ -28,6 +28,8 @@ DB_PASSWORD=""
 JWT_SECRET=""
 CORS_ORIGINS="*"
 REGISTRATION_ENABLED="false"
+ADMIN_USER="admin"
+ADMIN_PASSWORD="admin123"
 JVM_XMX="512m"
 RUN_USER="root"
 JAR_PATH=""
@@ -42,7 +44,9 @@ Opções:
   --port <porta>                Porta HTTP da API (padrão: 9041)
   --jwt-secret <segredo>        Segredo JWT (>= 32 bytes, compartilhado com os agentes)
   --cors-origins <origens>      Origens CORS permitidas separadas por vírgula (padrão: *)
-  --registration-enabled <bool> Permite cadastro público após bootstrap (padrão: false)
+  --registration-enabled <bool> Permite cadastro público (padrão: false)
+  --admin-user <usuario>        Usuário ADMIN inicial criado na instalação (padrão: admin)
+  --admin-password <senha>      Senha do usuário ADMIN inicial (padrão: admin123)
   --db-url <jdbc-url>           Opcional: sobrescreve o banco padrão H2 em arquivo
   --db-user <usuario>           Usuário do banco (padrão H2: sa)
   --db-password <senha>         Senha do banco (padrão H2: vazio)
@@ -66,6 +70,8 @@ while [[ $# -gt 0 ]]; do
     --jwt-secret) JWT_SECRET="$2"; shift 2 ;;
     --cors-origins) CORS_ORIGINS="$2"; shift 2 ;;
     --registration-enabled) REGISTRATION_ENABLED="$2"; shift 2 ;;
+    --admin-user) ADMIN_USER="$2"; shift 2 ;;
+    --admin-password) ADMIN_PASSWORD="$2"; shift 2 ;;
     --jar) JAR_PATH="$2"; shift 2 ;;
     --xmx) JVM_XMX="$2"; shift 2 ;;
     --service-name) SERVICE_NAME="$2"; shift 2 ;;
@@ -123,7 +129,13 @@ if [[ "$NON_INTERACTIVE" != "true" ]]; then
   read -r -p "CORS allowed origins [${CORS_ORIGINS}]: " input_cors
   CORS_ORIGINS="${input_cors:-$CORS_ORIGINS}"
 
-  read -r -p "Permitir cadastro público após bootstrap (true/false) [${REGISTRATION_ENABLED}]: " input_reg
+  read -r -p "Usuário ADMIN inicial [${ADMIN_USER}]: " input_admin_user
+  ADMIN_USER="${input_admin_user:-$ADMIN_USER}"
+
+  read -r -p "Senha ADMIN inicial [${ADMIN_PASSWORD}]: " input_admin_pass
+  ADMIN_PASSWORD="${input_admin_pass:-$ADMIN_PASSWORD}"
+
+  read -r -p "Permitir cadastro público (true/false) [${REGISTRATION_ENABLED}]: " input_reg
   REGISTRATION_ENABLED="${input_reg:-$REGISTRATION_ENABLED}"
 
   read -r -p "Memória máxima JVM (-Xmx) [${JVM_XMX}]: " input_xmx
@@ -190,6 +202,8 @@ APP_DB_PASSWORD=${DB_PASSWORD}
 JWT_SECRET=${JWT_SECRET}
 APP_CORS_ORIGINS=${CORS_ORIGINS}
 APP_REGISTRATION_ENABLED=${REGISTRATION_ENABLED}
+APP_ADMIN_USERNAME=${ADMIN_USER}
+APP_ADMIN_PASSWORD=${ADMIN_PASSWORD}
 EOF
 umask 022
 
@@ -242,6 +256,7 @@ echo "============================================================"
 echo "  Run-QA Backend instalado com sucesso!"
 echo "  Serviço:   ${SERVICE_NAME} (systemd em background)"
 echo "  Banco H2:  ${INSTALL_DIR}/data/run_qa_db.mv.db"
+echo "  Admin:     ${ADMIN_USER} (cadastro público desativado)"
 echo "  Versão:    http://<IP_DO_SERVIDOR>:${APP_PORT}/api/v1/public/version"
 echo "  Swagger:   http://<IP_DO_SERVIDOR>:${APP_PORT}/swagger-ui.html"
 echo ""
