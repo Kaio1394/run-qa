@@ -1,5 +1,5 @@
 import { ChangeEvent, FormEvent, useCallback, useEffect, useState } from 'react';
-import { FileJson, Pencil, Plus, Radio, Save, Trash2, Upload, X } from 'lucide-react';
+import { FileJson, Pencil, Plus, Radio, Save, Tag, Trash2, Upload, X } from 'lucide-react';
 import { ActionMenu } from './ActionMenu';
 import {
   createTibcoTemplate,
@@ -9,38 +9,260 @@ import {
   updateTibcoTemplate,
 } from '../api/client';
 
-function summarizeConfigJson(raw: string): {
+interface ParsedTagRow {
+  msgIndex: number;
+  groupIndex: number;
+  tagId: string;
+  type: string;
+  value: string;
+}
+
+interface ParsedTibcoConfig {
   valid: boolean;
   daemon: string;
   network: string;
   service: string;
-  tagCount: number;
-} {
+  tags: ParsedTagRow[];
+}
+
+const TIBCO_TAG_TYPES = ['STRING', 'FIX', 'LONG', 'INT', 'DOUBLE', 'BOOL', 'OPAQUE'];
+
+function parseTibcoConfigJson(raw: string): ParsedTibcoConfig {
   try {
     const parsed = JSON.parse(raw);
     const cfg = parsed?.tibcoConfig || {};
-    let tagCount = 0;
+    const tags: ParsedTagRow[] = [];
     if (Array.isArray(parsed?.messages)) {
-      for (const m of parsed.messages) {
+      parsed.messages.forEach((m: { tags?: unknown[] }, msgIndex: number) => {
         if (Array.isArray(m?.tags)) {
-          for (const g of m.tags) {
-            if (g && typeof g === 'object') {
-              tagCount += Object.keys(g).length;
+          m.tags.forEach((group: unknown, groupIndex: number) => {
+            if (group && typeof group === 'object') {
+              for (const [tagId, spec] of Object.entries(group as Record<string, { type?: string; value?: unknown }>)) {
+                tags.push({
+                  msgIndex,
+                  groupIndex,
+                  tagId,
+                  type: String(spec?.type || 'STRING').toUpperCase(),
+                  value: spec?.value == null ? '' : String(spec.value),
+                });
+              }
             }
-          }
+          });
         }
-      }
+      });
     }
     return {
       valid: true,
-      daemon: String(cfg.daemon || '—'),
-      network: String(cfg.network || '—'),
-      service: String(cfg.service || '—'),
-      tagCount,
+      daemon: String(cfg.daemon || ''),
+      network: String(cfg.network || ''),
+      service: String(cfg.service || ''),
+      tags,
     };
   } catch {
-    return { valid: false, daemon: '—', network: '—', service: '—', tagCount: 0 };
+    return { valid: false, daemon: '', network: '', service: '', tags: [] };
   }
+}
+
+function updateTagInJson(
+  raw: string,
+  row: ParsedTagRow,
+  patch: { tagId?: string; type?: string; value?: string }
+): string {
+  try {
+    const parsed = JSON.parse(raw);
+    const group = parsed?.messages?.[row.msgIndex]?.tags?.[row.groupIndex];
+    if (!group || typeof group !== 'object') return raw;
+
+    const nextTagId = (patch.tagId !== undefined ? patch.tagId : row.tagId).trim() || row.tagId;
+    const nextSpec = {
+      type: patch.type !== undefined ? patch.type : row.type,
+      value: patch.value !== undefined ? patch.value : row.value,
+    };
+
+    if (nextTagId !== row.tagId) {
+      // Preserve key order when renaming a tag
+      const rebuilt: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(group)) {
+        if (k === row.tagId) {
+          rebuilt[nextTagId] = nextSpec;
+        } else {
+          rebuilt[k] = v;
+        }
+      }
+      parsed.messages[row.msgIndex].tags[row.groupIndex] = rebuilt;
+    } else {
+      group[row.tagId] = nextSpec;
+    }
+    return JSON.stringify(parsed, null, 2);
+  } catch {
+    return raw;
+  }
+}
+
+function removeTagFromJson(raw: string, row: ParsedTagRow): string {
+  try {
+    const parsed = JSON.parse(raw);
+    const group = parsed?.messages?.[row.msgIndex]?.tags?.[row.groupIndex];
+    if (!group || typeof group !== 'object') return raw;
+    delete group[row.tagId];
+    return JSON.stringify(parsed, null, 2);
+  } catch {
+    return raw;
+  }
+}
+
+function addTagToJson(raw: string): string {
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed.messages) || parsed.messages.length === 0) {
+      parsed.messages = [{ tags: [{}] }];
+    }
+    if (!Array.isArray(parsed.messages[0].tags) || parsed.messages[0].tags.length === 0) {
+      parsed.messages[0].tags = [{}];
+    }
+    const group = parsed.messages[0].tags[0];
+    let candidate = 20000;
+    while (Object.prototype.hasOwnProperty.call(group, String(candidate))) {
+      candidate += 1;
+    }
+    group[String(candidate)] = { type: 'STRING', value: '' };
+    return JSON.stringify(parsed, null, 2);
+  } catch {
+    return raw;
+  }
+}
+
+interface TibcoTagsPreviewTableProps {
+  configJson: string;
+  onChangeJson: (nextJson: string) => void;
+}
+
+function TibcoTagsPreviewTable({ configJson, onChangeJson }: TibcoTagsPreviewTableProps) {
+  if (!configJson.trim()) return null;
+  const parsed = parseTibcoConfigJson(configJson);
+
+  if (!parsed.valid) {
+    return (
+      <div className="sei-alert sei-alert-error" style={{ marginTop: 10, fontSize: 12.5 }}>
+        JSON inválido — verifique a sintaxe para visualizar as tags TIBCO.
+      </div>
+    );
+  }
+
+  return (
+    <div
+      style={{
+        marginTop: 12,
+        border: '1px solid #cbd5e1',
+        borderRadius: 8,
+        background: '#f8fafc',
+        padding: 12,
+      }}
+    >
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: 8,
+          marginBottom: 10,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 700, color: '#003366' }}>
+          <Tag size={14} />
+          Tags TIBCO carregadas ({parsed.tags.length})
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, color: '#475569' }}>
+          <span>
+            daemon: <code>{parsed.daemon || '—'}</code>
+          </span>
+          <span>
+            network: <code>{parsed.network || '—'}</code>
+          </span>
+          <span>
+            service: <code>{parsed.service || '—'}</code>
+          </span>
+          <button
+            type="button"
+            className="sei-btn sei-btn-secondary sei-btn-sm"
+            style={{ padding: '2px 8px', fontSize: 11.5 }}
+            onClick={() => onChangeJson(addTagToJson(configJson))}
+          >
+            <Plus size={12} />
+            Adicionar Tag
+          </button>
+        </div>
+      </div>
+
+      {parsed.tags.length === 0 ? (
+        <div style={{ fontSize: 12, color: '#64748b' }}>
+          Nenhuma tag encontrada em <code>messages[].tags[]</code>. Clique em "Adicionar Tag" para incluir.
+        </div>
+      ) : (
+        <div style={{ maxHeight: 260, overflowY: 'auto', border: '1px solid #e2e8f0', borderRadius: 6, background: '#fff' }}>
+          <table className="sei-table" style={{ margin: 0, fontSize: 12 }}>
+            <thead>
+              <tr>
+                <th style={{ width: 110 }}>Tag ID</th>
+                <th style={{ width: 120 }}>Tipo</th>
+                <th>Valor / Placeholder</th>
+                <th style={{ width: 44, textAlign: 'center' }}>Ação</th>
+              </tr>
+            </thead>
+            <tbody>
+              {parsed.tags.map((row, idx) => (
+                <tr key={`${row.msgIndex}-${row.groupIndex}-${row.tagId}-${idx}`}>
+                  <td>
+                    <input
+                      className="sei-input"
+                      style={{ padding: '4px 6px', fontSize: 12, fontFamily: 'monospace', fontWeight: 600 }}
+                      value={row.tagId}
+                      onChange={(e) => onChangeJson(updateTagInJson(configJson, row, { tagId: e.target.value }))}
+                    />
+                  </td>
+                  <td>
+                    <select
+                      className="sei-select"
+                      style={{ padding: '4px 6px', fontSize: 12 }}
+                      value={TIBCO_TAG_TYPES.includes(row.type) ? row.type : 'STRING'}
+                      onChange={(e) => onChangeJson(updateTagInJson(configJson, row, { type: e.target.value }))}
+                    >
+                      {TIBCO_TAG_TYPES.map((t) => (
+                        <option key={t} value={t}>
+                          {t}
+                        </option>
+                      ))}
+                    </select>
+                  </td>
+                  <td>
+                    <input
+                      className="sei-input"
+                      style={{ padding: '4px 6px', fontSize: 12, fontFamily: 'monospace' }}
+                      value={row.value}
+                      onChange={(e) => onChangeJson(updateTagInJson(configJson, row, { value: e.target.value }))}
+                      placeholder='Ex.: @MESSAGE@, @DATETIME@, @SEQ_NUM(counter)@'
+                    />
+                  </td>
+                  <td style={{ textAlign: 'center' }}>
+                    <button
+                      type="button"
+                      className="sei-btn sei-btn-secondary sei-btn-sm"
+                      style={{ padding: '4px 6px', color: '#dc2626' }}
+                      title={`Remover tag ${row.tagId}`}
+                      onClick={() => onChangeJson(removeTagFromJson(configJson, row))}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function TibcoTemplatesSection() {
@@ -110,8 +332,8 @@ export function TibcoTemplatesSection() {
     setError(null);
     setSuccess(null);
 
-    const summary = summarizeConfigJson(configJson);
-    if (!summary.valid) {
+    const parsed = parseTibcoConfigJson(configJson);
+    if (!parsed.valid) {
       setError('O conteúdo do template não é um JSON válido.');
       return;
     }
@@ -150,7 +372,7 @@ export function TibcoTemplatesSection() {
     if (!editing) return;
     setEditError(null);
 
-    if (!summarizeConfigJson(editConfigJson).valid) {
+    if (!parseTibcoConfigJson(editConfigJson).valid) {
       setEditError('O JSON informado não é válido.');
       return;
     }
@@ -186,8 +408,6 @@ export function TibcoTemplatesSection() {
     }
   };
 
-  const createPreview = configJson.trim() ? summarizeConfigJson(configJson) : null;
-
   return (
     <>
       <section className="sei-card">
@@ -196,7 +416,7 @@ export function TibcoTemplatesSection() {
           Templates TIBCO Rendezvous
         </h1>
         <p className="sei-section-subtitle">
-          Cadastre os arquivos JSON de configuração das tags TIBCO (ex.: UMDF, Indicadores) para reutilizar diretamente no nó TIBCO do editor de Fluxos.
+          Cadastre os arquivos JSON de configuração das tags TIBCO (ex.: UMDF, Indicadores). Ao carregar o JSON, todas as tags encontradas aparecem automaticamente para conferência e edição.
         </p>
       </section>
 
@@ -263,20 +483,15 @@ export function TibcoTemplatesSection() {
             <textarea
               id="tibco-tpl-json"
               className="sei-input"
-              rows={8}
+              rows={7}
               style={{ fontFamily: 'monospace', fontSize: 12 }}
               value={configJson}
               onChange={(e) => setConfigJson(e.target.value)}
               placeholder='{"tibcoConfig":{"daemon":"...","network":"...","service":"..."},"messages":[{"tags":[{"20000":{"type":"FIX","value":"@MESSAGE@"}}]}]}'
               required
             />
-            {createPreview && (
-              <div style={{ marginTop: 6, fontSize: 12, color: createPreview.valid ? '#15803d' : '#b91c1c' }}>
-                {createPreview.valid
-                  ? `JSON válido • ${createPreview.tagCount} tag(s) • daemon: ${createPreview.daemon} | network: ${createPreview.network} | service: ${createPreview.service}`
-                  : 'JSON inválido — verifique a sintaxe.'}
-              </div>
-            )}
+
+            <TibcoTagsPreviewTable configJson={configJson} onChangeJson={setConfigJson} />
           </div>
 
           <div style={{ marginTop: 14 }}>
@@ -299,7 +514,7 @@ export function TibcoTemplatesSection() {
               <tr>
                 <th>Nome</th>
                 <th>Descrição</th>
-                <th>Tags / Config</th>
+                <th>Tags Encontradas</th>
                 <th>Criado por</th>
                 <th>Atualizado em</th>
                 <th style={{ textAlign: 'right' }}>Ações</th>
@@ -320,7 +535,7 @@ export function TibcoTemplatesSection() {
                 </tr>
               ) : (
                 templates.map((tpl) => {
-                  const info = summarizeConfigJson(tpl.configJson);
+                  const info = parseTibcoConfigJson(tpl.configJson);
                   return (
                     <tr key={tpl.id}>
                       <td style={{ fontWeight: 600 }}>
@@ -330,8 +545,30 @@ export function TibcoTemplatesSection() {
                         </span>
                       </td>
                       <td style={{ color: 'var(--muted)' }}>{tpl.description || '—'}</td>
-                      <td style={{ fontSize: 12 }}>
-                        <strong>{info.tagCount}</strong> tag(s) • <code>{info.daemon}</code>
+                      <td>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                          {info.tags.slice(0, 6).map((t, i) => (
+                            <span
+                              key={`${t.tagId}-${i}`}
+                              style={{
+                                fontSize: 11,
+                                fontFamily: 'monospace',
+                                background: '#eef2ff',
+                                color: '#3730a3',
+                                padding: '2px 6px',
+                                borderRadius: 4,
+                              }}
+                              title={`${t.tagId} (${t.type}) = ${t.value}`}
+                            >
+                              {t.tagId}:{t.type}
+                            </span>
+                          ))}
+                          {info.tags.length > 6 && (
+                            <span style={{ fontSize: 11, color: '#64748b' }}>
+                              +{info.tags.length - 6} tag(s)
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td>{tpl.createdBy || '—'}</td>
                       <td style={{ fontSize: 12, color: 'var(--muted)' }}>
@@ -342,7 +579,7 @@ export function TibcoTemplatesSection() {
                           ariaLabel={`Opções do template ${tpl.name}`}
                           items={[
                             {
-                              label: 'Editar / Trocar JSON',
+                              label: 'Editar / Ver Tags',
                               icon: <Pencil size={14} />,
                               onClick: () => openEditModal(tpl),
                             },
@@ -380,7 +617,14 @@ export function TibcoTemplatesSection() {
         >
           <div
             className="sei-card"
-            style={{ width: '100%', maxWidth: 680, margin: 0, boxShadow: '0 20px 50px rgba(0,0,0,0.22)' }}
+            style={{
+              width: '100%',
+              maxWidth: 780,
+              maxHeight: '90vh',
+              overflowY: 'auto',
+              margin: 0,
+              boxShadow: '0 20px 50px rgba(0,0,0,0.22)',
+            }}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="sei-card-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -405,28 +649,30 @@ export function TibcoTemplatesSection() {
 
             <form onSubmit={handleSaveEdit}>
               <div style={{ display: 'grid', gap: 12 }}>
-                <div className="sei-field">
-                  <label htmlFor="edit-tpl-name">Nome do Template</label>
-                  <input
-                    id="edit-tpl-name"
-                    className="sei-input"
-                    type="text"
-                    value={editName}
-                    onChange={(e) => setEditName(e.target.value)}
-                    required
-                  />
-                </div>
+                <div className="sei-form-grid">
+                  <div className="sei-field">
+                    <label htmlFor="edit-tpl-name">Nome do Template</label>
+                    <input
+                      id="edit-tpl-name"
+                      className="sei-input"
+                      type="text"
+                      value={editName}
+                      onChange={(e) => setEditName(e.target.value)}
+                      required
+                    />
+                  </div>
 
-                <div className="sei-field">
-                  <label htmlFor="edit-tpl-desc">Descrição</label>
-                  <input
-                    id="edit-tpl-desc"
-                    className="sei-input"
-                    type="text"
-                    value={editDescription}
-                    onChange={(e) => setEditDescription(e.target.value)}
-                    placeholder="Opcional"
-                  />
+                  <div className="sei-field">
+                    <label htmlFor="edit-tpl-desc">Descrição</label>
+                    <input
+                      id="edit-tpl-desc"
+                      className="sei-input"
+                      type="text"
+                      value={editDescription}
+                      onChange={(e) => setEditDescription(e.target.value)}
+                      placeholder="Opcional"
+                    />
+                  </div>
                 </div>
 
                 <div className="sei-field">
@@ -448,12 +694,14 @@ export function TibcoTemplatesSection() {
                   <textarea
                     id="edit-tpl-json"
                     className="sei-input"
-                    rows={10}
+                    rows={6}
                     style={{ fontFamily: 'monospace', fontSize: 12 }}
                     value={editConfigJson}
                     onChange={(e) => setEditConfigJson(e.target.value)}
                     required
                   />
+
+                  <TibcoTagsPreviewTable configJson={editConfigJson} onChangeJson={setEditConfigJson} />
                 </div>
               </div>
 
