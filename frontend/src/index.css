@@ -1369,3 +1369,10 @@ body,
   background: #e0f2fe;
   color: #0369a1;
 }
+
+.flow-free-node.commented {
+  opacity: 0.58;
+  border-style: dashed !important;
+  border-color: #94a3b8 !important;
+  filter: grayscale(0.45);
+}

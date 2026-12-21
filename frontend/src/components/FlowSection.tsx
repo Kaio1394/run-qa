@@ -10,6 +10,8 @@ import {
   Database,
   Download,
   Edit2,
+  Eye,
+  EyeOff,
   FileText,
   FolderOpen,
   GitBranch,
@@ -92,6 +94,7 @@ interface BaseNodeData {
   label: string;
   x: number;
   y: number;
+  disabled?: boolean;
 }
 
 interface LogNodeData extends BaseNodeData {
@@ -464,6 +467,25 @@ export function FlowSection() {
     mouseY: number;
   } | null>(null);
   const [hoverTargetNodeId, setHoverTargetNodeId] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    nodeId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setContextMenu(null);
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [contextMenu]);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
@@ -1130,13 +1152,14 @@ export function FlowSection() {
 
     const hasRunnableWork = nodes.some(
       (n) =>
-        n.kind === 'script' ||
-        n.kind === 'http' ||
-        n.kind === 'file' ||
-        n.kind === 'if' ||
-        n.kind === 'tibco' ||
-        n.kind === 'db' ||
-        (n.kind === 'log' && Boolean(n.message?.trim()))
+        !n.disabled &&
+        (n.kind === 'script' ||
+          n.kind === 'http' ||
+          n.kind === 'file' ||
+          n.kind === 'if' ||
+          n.kind === 'tibco' ||
+          n.kind === 'db' ||
+          (n.kind === 'log' && Boolean(n.message?.trim())))
     );
     if (!hasRunnableWork) {
       setEditorError(
@@ -1146,6 +1169,7 @@ export function FlowSection() {
     }
 
     for (const node of nodes) {
+      if (node.disabled) continue;
       if (node.kind === 'log' && !node.logPath.trim()) {
         setSelectedNodeId(node.id);
         setEditorError('Informe o caminho do arquivo de log no nó "Log".');
@@ -1316,6 +1340,13 @@ export function FlowSection() {
         }
 
         if (!activeNodeIds.has(node.id)) {
+          continue;
+        }
+
+        if (node.disabled) {
+          accumulatedOutput += `\n[Comentado • ${node.label}] Nó desativado — pulando e seguindo para o próximo nó.\n`;
+          setConsoleLog(accumulatedOutput);
+          activateOutgoing(node.id);
           continue;
         }
 
@@ -2591,9 +2622,15 @@ export function FlowSection() {
                       key={node.id}
                       className={`flow-free-node ${selectedNodeId === node.id ? 'selected' : ''} ${stateClass} ${
                         isTargetHighlight ? 'connect-target' : ''
-                      }`}
+                      } ${node.disabled ? 'commented' : ''}`}
                       style={{ left: node.x, top: node.y }}
                       onPointerDown={(e) => handleNodePointerDown(e, node)}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setSelectedNodeId(node.id);
+                        setContextMenu({ nodeId: node.id, x: e.clientX, y: e.clientY });
+                      }}
                       onPointerEnter={() => {
                         if (connectingFrom && connectingFrom.sourceId !== node.id) {
                           setHoverTargetNodeId(node.id);
@@ -2707,7 +2744,24 @@ export function FlowSection() {
                             )}
                           </div>
                           <div>
-                            <div className="flow-node-title">{node.label}</div>
+                            <div className="flow-node-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                              <span>{node.label}</span>
+                              {node.disabled && (
+                                <span
+                                  style={{
+                                    fontSize: 9.5,
+                                    fontWeight: 700,
+                                    background: '#e2e8f0',
+                                    color: '#475569',
+                                    padding: '1px 5px',
+                                    borderRadius: 4,
+                                    letterSpacing: '0.03em',
+                                  }}
+                                >
+                                  COMENTADO
+                                </span>
+                              )}
+                            </div>
                             <div className="flow-node-type">
                               {node.kind === 'log'
                                 ? 'Arquivo de Log'
@@ -4375,6 +4429,82 @@ export function FlowSection() {
               )}
             </aside>
           </div>
+
+          {/* Menu de contexto (botão direito no nó) */}
+          {contextMenu && (() => {
+            const targetNode = nodes.find((n) => n.id === contextMenu.nodeId);
+            if (!targetNode) return null;
+            return (
+              <div
+                style={{
+                  position: 'fixed',
+                  left: contextMenu.x,
+                  top: contextMenu.y,
+                  zIndex: 2000,
+                  minWidth: 215,
+                  background: '#ffffff',
+                  border: '1px solid #cbd5e1',
+                  borderRadius: 8,
+                  boxShadow: '0 10px 30px rgba(15, 23, 42, 0.18)',
+                  padding: 4,
+                }}
+                onClick={(e) => e.stopPropagation()}
+                onContextMenu={(e) => e.preventDefault()}
+              >
+                <button
+                  type="button"
+                  disabled={running}
+                  style={{
+                    width: '100%',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    padding: '8px 10px',
+                    border: 'none',
+                    background: 'transparent',
+                    borderRadius: 6,
+                    fontSize: 13,
+                    color: '#0f172a',
+                    cursor: running ? 'not-allowed' : 'pointer',
+                    textAlign: 'left',
+                  }}
+                  onClick={() => {
+                    updateNode(targetNode.id, { disabled: !targetNode.disabled });
+                    setContextMenu(null);
+                  }}
+                >
+                  {targetNode.disabled ? <Eye size={15} color="#0369a1" /> : <EyeOff size={15} color="#64748b" />}
+                  {targetNode.disabled ? 'Descomentar nó (ativar)' : 'Comentar nó (desativar)'}
+                </button>
+                <div style={{ height: 1, background: '#e2e8f0', margin: '4px 0' }} />
+                <button
+                  type="button"
+                  disabled={running}
+                  style={{
+                    width: '100%',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    padding: '8px 10px',
+                    border: 'none',
+                    background: 'transparent',
+                    borderRadius: 6,
+                    fontSize: 13,
+                    color: '#dc2626',
+                    cursor: running ? 'not-allowed' : 'pointer',
+                    textAlign: 'left',
+                  }}
+                  onClick={() => {
+                    removeNode(targetNode.id);
+                    setContextMenu(null);
+                  }}
+                >
+                  <Trash2 size={15} />
+                  Remover nó
+                </button>
+              </div>
+            );
+          })()}
 
           {/* Drawer Inferior: Console do Terminal */}
           <div className="flow-console-drawer">
