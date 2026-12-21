@@ -1,0 +1,13 @@
+[Unit]
+Description=Run-QA API (Single-Tenant)
+After=network.target docker.service
+
+[Service]
+WorkingDirectory=/app/run-qa-api
+EnvironmentFile=/app/run-qa-api/environment
+ExecStart=/usr/bin/java -Duser.timezone=America/Sao_Paulo -Xmx512m -jar /app/run-qa-api/run-qa-api.jar
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

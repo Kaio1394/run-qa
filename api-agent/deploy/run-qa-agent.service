@@ -1,0 +1,13 @@
+[Unit]
+Description=Run-QA Linux Script Execution Agent
+After=network.target
+
+[Service]
+WorkingDirectory=/app/run-qa-agent
+EnvironmentFile=/app/run-qa-agent/environment
+ExecStart=/usr/bin/java -Duser.timezone=America/Sao_Paulo -Xmx512m -jar /app/run-qa-agent/run-qa-agent.jar
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

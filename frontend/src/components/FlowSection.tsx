@@ -1,0 +1,3657 @@
+import { ChangeEvent, DragEvent, MouseEvent, PointerEvent, useEffect, useRef, useState, WheelEvent } from 'react';
+import {
+  AlertCircle,
+  ArrowLeft,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  Clock,
+  Download,
+  Edit2,
+  FileText,
+  FolderOpen,
+  GitBranch,
+  Globe,
+  GripVertical,
+  Play,
+  Plus,
+  RefreshCw,
+  Save,
+  Sliders,
+  Square,
+  Terminal,
+  Trash2,
+  Upload,
+  Workflow,
+  X,
+  XCircle,
+} from 'lucide-react';
+import { ActionMenu } from './ActionMenu';
+import {
+  AgentApiDto,
+  AgentScriptStatusDto,
+  cancelAgentScript,
+  createWorkflow,
+  deleteWorkflow,
+  executeAgentFileAction,
+  executeAgentScript,
+  executeWorkflowHttpRequest,
+  FileActionType,
+  finishWorkflowExecution,
+  getAgentApis,
+  getAgentScriptStatus,
+  getWorkflows,
+  resolveAgentBaseUrl,
+  startWorkflowExecution,
+  updateWorkflow,
+  WorkflowDto,
+  WorkflowExecutionStatus,
+} from '../api/client';
+
+type NodeKind = 'log' | 'script' | 'http' | 'file' | 'if';
+type LogMode = 'append' | 'overwrite';
+type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+type ScriptShell = 'auto' | 'bash' | 'powershell' | 'cmd';
+type IfConditionType =
+  | 'STRING_EQUALS'
+  | 'STRING_NOT_EQUALS'
+  | 'STRING_CONTAINS'
+  | 'STRING_NOT_CONTAINS'
+  | 'STRING_STARTS_WITH'
+  | 'STRING_ENDS_WITH'
+  | 'IS_EMPTY'
+  | 'IS_NOT_EMPTY'
+  | 'INT_EQUALS'
+  | 'INT_NOT_EQUALS'
+  | 'INT_GREATER_THAN'
+  | 'INT_GREATER_OR_EQUAL'
+  | 'INT_LESS_THAN'
+  | 'INT_LESS_OR_EQUAL'
+  | 'LIST_LEN_EQUALS'
+  | 'LIST_LEN_GREATER_THAN'
+  | 'LIST_LEN_LESS_THAN'
+  | 'LIST_IS_EMPTY'
+  | 'LIST_IS_NOT_EMPTY'
+  | 'FILE_EXISTS'
+  | 'FILE_NOT_EXISTS';
+type EdgeSourceHandle = 'default' | 'true' | 'false';
+type IfCombinator = 'AND' | 'OR';
+type NodeRunState = 'idle' | 'running' | 'succeeded' | 'failed';
+
+interface BaseNodeData {
+  id: string;
+  label: string;
+  x: number;
+  y: number;
+}
+
+interface LogNodeData extends BaseNodeData {
+  kind: 'log';
+  logPath: string;
+  logMode: LogMode;
+  message?: string;
+  selectedAgentId?: string;
+}
+
+interface ScriptNodeData extends BaseNodeData {
+  kind: 'script';
+  selectedAgentId: string;
+  shell?: ScriptShell;
+  script: string;
+  workingDirectory: string;
+  timeoutSeconds: number;
+  outputVariableName?: string;
+}
+
+interface HttpNodeData extends BaseNodeData {
+  kind: 'http';
+  method: HttpMethod;
+  url: string;
+  headersJson: string;
+  body: string;
+  timeoutSeconds: number;
+  responseVariableName?: string;
+  statusVariableName?: string;
+}
+
+interface FileNodeData extends BaseNodeData {
+  kind: 'file';
+  selectedAgentId: string;
+  action: FileActionType;
+  path: string;
+  destinationPath?: string;
+  content?: string;
+  overwrite?: boolean;
+  outputVariableName?: string;
+}
+
+interface IfConditionRule {
+  id: string;
+  conditionType: IfConditionType;
+  leftValue: string;
+  rightValue: string;
+  selectedAgentId?: string;
+}
+
+interface IfNodeData extends BaseNodeData {
+  kind: 'if';
+  combinator?: IfCombinator;
+  conditions?: IfConditionRule[];
+  // Legacy single-condition fields kept optional for backward compatibility
+  conditionType?: IfConditionType;
+  leftValue?: string;
+  rightValue?: string;
+  selectedAgentId?: string;
+}
+
+type FlowNodeData = LogNodeData | ScriptNodeData | HttpNodeData | FileNodeData | IfNodeData;
+
+interface FlowEdge {
+  id: string;
+  source: string;
+  target: string;
+  sourceHandle?: EdgeSourceHandle;
+}
+
+type VariableScope = 'internal' | 'input' | 'output';
+type VariableValueType = 'string' | 'int' | 'list';
+
+interface FlowVariable {
+  id: string;
+  name: string;
+  scope: VariableScope;
+  valueType: VariableValueType;
+  defaultValue: string;
+  description: string;
+}
+
+interface StoredFlowGraph {
+  nodes: FlowNodeData[];
+  edges: FlowEdge[];
+  variables: FlowVariable[];
+}
+
+const NODE_WIDTH = 250;
+const NODE_HEIGHT = 112;
+const DND_MIME = 'application/x-runqa-node-kind';
+
+function createId(): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function parseWorkflowGraph(rawJson: string): StoredFlowGraph {
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (Array.isArray(parsed)) {
+      const nodes = (parsed as Partial<FlowNodeData>[]).map((n, idx) => ({
+        ...n,
+        x: typeof n.x === 'number' ? n.x : 80 + idx * 320,
+        y: typeof n.y === 'number' ? n.y : 140,
+      })) as FlowNodeData[];
+      const edges: FlowEdge[] = [];
+      for (let i = 0; i < nodes.length - 1; i++) {
+        edges.push({ id: `edge-${i}`, source: nodes[i].id, target: nodes[i + 1].id });
+      }
+      return { nodes, edges, variables: [] };
+    }
+    if (parsed && Array.isArray(parsed.nodes)) {
+      const rawVars = Array.isArray(parsed.variables) ? parsed.variables : [];
+      const variables: FlowVariable[] = rawVars.map((v: Record<string, unknown>) => ({
+        id: typeof v.id === 'string' ? v.id : createId(),
+        name: typeof v.name === 'string' ? v.name : '',
+        scope:
+          v.scope === 'internal' || v.scope === 'input' || v.scope === 'output'
+            ? v.scope
+            : v.direction === 'input' || v.direction === 'output'
+              ? v.direction
+              : 'internal',
+        valueType:
+          v.valueType === 'string' || v.valueType === 'int' || v.valueType === 'list'
+            ? v.valueType
+            : 'string',
+        defaultValue: typeof v.defaultValue === 'string' ? v.defaultValue : '',
+        description: typeof v.description === 'string' ? v.description : '',
+      }));
+      return {
+        nodes: parsed.nodes as FlowNodeData[],
+        edges: Array.isArray(parsed.edges) ? (parsed.edges as FlowEdge[]) : [],
+        variables,
+      };
+    }
+  } catch {
+    // ignore malformed json
+  }
+  return { nodes: [], edges: [], variables: [] };
+}
+
+function substituteVariables(text: string, values: Record<string, string>): string {
+  return text.replace(/\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g, (match, varName: string) => {
+    return Object.prototype.hasOwnProperty.call(values, varName) ? values[varName] : match;
+  });
+}
+
+function extractOutputsFromLog(output: string, declaredOutputNames: Set<string>): Record<string, string> {
+  const found: Record<string, string> = {};
+  const lines = output.split(/\r?\n/);
+  for (const line of lines) {
+    const ghaMatch = line.match(/^::set-output\s+name=([A-Za-z_][A-Za-z0-9_]*)::(.*)$/);
+    if (ghaMatch) {
+      const [, name, val] = ghaMatch;
+      if (declaredOutputNames.size === 0 || declaredOutputNames.has(name)) {
+        found[name] = val;
+      }
+      continue;
+    }
+    const prefixMatch = line.match(/^RUN_QA_OUTPUT_([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
+    if (prefixMatch) {
+      const [, name, val] = prefixMatch;
+      if (declaredOutputNames.size === 0 || declaredOutputNames.has(name)) {
+        found[name] = val;
+      }
+    }
+  }
+  return found;
+}
+
+const FILE_ACTION_LABELS: Record<FileActionType, string> = {
+  READ: 'Ler Arquivo',
+  WRITE: 'Criar / Sobrescrever Arquivo',
+  APPEND: 'Acrescentar ao Arquivo',
+  COPY: 'Copiar Arquivo',
+  MOVE: 'Mover / Renomear',
+  DELETE: 'Excluir Arquivo / Pasta',
+  EXISTS: 'Verificar se Existe',
+  LIST_DIR: 'Listar Pasta',
+  MKDIR: 'Criar Pasta',
+};
+
+const IF_CONDITION_LABELS: Record<IfConditionType, string> = {
+  STRING_EQUALS: 'Texto igual a (==)',
+  STRING_NOT_EQUALS: 'Texto diferente de (!=)',
+  STRING_CONTAINS: 'Texto contém',
+  STRING_NOT_CONTAINS: 'Texto não contém',
+  STRING_STARTS_WITH: 'Começa com',
+  STRING_ENDS_WITH: 'Termina com',
+  IS_EMPTY: 'Está vazio',
+  IS_NOT_EMPTY: 'Não está vazio',
+  INT_EQUALS: 'Número igual a (==)',
+  INT_NOT_EQUALS: 'Número diferente de (!=)',
+  INT_GREATER_THAN: 'Maior que (>)',
+  INT_GREATER_OR_EQUAL: 'Maior ou igual (>=)',
+  INT_LESS_THAN: 'Menor que (<)',
+  INT_LESS_OR_EQUAL: 'Menor ou igual (<=)',
+  LIST_LEN_EQUALS: 'Tamanho da lista igual a (==)',
+  LIST_LEN_GREATER_THAN: 'Tamanho da lista maior que (>)',
+  LIST_LEN_LESS_THAN: 'Tamanho da lista menor que (<)',
+  LIST_IS_EMPTY: 'Lista está vazia',
+  LIST_IS_NOT_EMPTY: 'Lista não está vazia',
+  FILE_EXISTS: 'Arquivo / Pasta existe',
+  FILE_NOT_EXISTS: 'Arquivo / Pasta NÃO existe',
+};
+
+function isFileCondition(cond: IfConditionType): boolean {
+  return cond === 'FILE_EXISTS' || cond === 'FILE_NOT_EXISTS';
+}
+
+function isUnaryCondition(cond: IfConditionType): boolean {
+  return (
+    cond === 'IS_EMPTY' ||
+    cond === 'IS_NOT_EMPTY' ||
+    cond === 'LIST_IS_EMPTY' ||
+    cond === 'LIST_IS_NOT_EMPTY' ||
+    isFileCondition(cond)
+  );
+}
+
+function parseListLength(raw: string): number {
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (Array.isArray(parsed)) return parsed.length;
+  } catch {
+    // fallback to comma/newline split
+  }
+  return trimmed
+    .split(/[\r\n,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean).length;
+}
+
+function resolveIfValue(expr: string, vars: Record<string, string>): string {
+  const trimmed = expr.trim();
+  if (Object.prototype.hasOwnProperty.call(vars, trimmed)) {
+    return vars[trimmed];
+  }
+  return substituteVariables(expr, vars);
+}
+
+function getIfConditions(node: IfNodeData): IfConditionRule[] {
+  if (Array.isArray(node.conditions) && node.conditions.length > 0) {
+    return node.conditions;
+  }
+  return [
+    {
+      id: `${node.id}-c1`,
+      conditionType: node.conditionType ?? 'INT_EQUALS',
+      leftValue: node.leftValue ?? '',
+      rightValue: node.rightValue ?? '',
+      selectedAgentId: node.selectedAgentId,
+    },
+  ];
+}
+
+function bezierPath(x1: number, y1: number, x2: number, y2: number): string {
+  const dx = Math.max(60, Math.abs(x2 - x1) * 0.5);
+  return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+}
+
+function topologicalOrder(nodes: FlowNodeData[], edges: FlowEdge[]): FlowNodeData[] {
+  const inDegree = new Map<string, number>();
+  const adj = new Map<string, string[]>();
+  for (const n of nodes) {
+    inDegree.set(n.id, 0);
+    adj.set(n.id, []);
+  }
+  for (const e of edges) {
+    if (inDegree.has(e.source) && inDegree.has(e.target)) {
+      adj.get(e.source)!.push(e.target);
+      inDegree.set(e.target, (inDegree.get(e.target) ?? 0) + 1);
+    }
+  }
+
+  const queue: string[] = [];
+  for (const n of nodes) {
+    if ((inDegree.get(n.id) ?? 0) === 0) {
+      queue.push(n.id);
+    }
+  }
+
+  const orderedIds: string[] = [];
+  while (queue.length > 0) {
+    const id = queue.shift()!;
+    orderedIds.push(id);
+    for (const next of adj.get(id) ?? []) {
+      const deg = (inDegree.get(next) ?? 1) - 1;
+      inDegree.set(next, deg);
+      if (deg === 0) queue.push(next);
+    }
+  }
+
+  // Append any remaining nodes (e.g. if cycle) so nothing is silently dropped
+  for (const n of nodes) {
+    if (!orderedIds.includes(n.id)) orderedIds.push(n.id);
+  }
+
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  return orderedIds.map((id) => byId.get(id)!).filter(Boolean);
+}
+
+export function FlowSection() {
+  // List view state
+  const [savedWorkflows, setSavedWorkflows] = useState<WorkflowDto[]>([]);
+  const [loadingWorkflows, setLoadingWorkflows] = useState(true);
+  const [listError, setListError] = useState<string | null>(null);
+
+  // Editor modal/fullscreen state
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [currentWorkflowId, setCurrentWorkflowId] = useState<string | null>(null);
+  const [workflowName, setWorkflowName] = useState('');
+  const [nodes, setNodes] = useState<FlowNodeData[]>([]);
+  const [edges, setEdges] = useState<FlowEdge[]>([]);
+  const [variables, setVariables] = useState<FlowVariable[]>([]);
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [inspectorTab, setInspectorTab] = useState<'node' | 'variables'>('node');
+  const [capturedOutputs, setCapturedOutputs] = useState<Record<string, string>>({});
+  const [expandedVarIds, setExpandedVarIds] = useState<Record<string, boolean>>({});
+  const [addingVariable, setAddingVariable] = useState(false);
+  const [newVarName, setNewVarName] = useState('');
+  const [newVarScope, setNewVarScope] = useState<VariableScope>('internal');
+  const [newVarType, setNewVarType] = useState<VariableValueType>('string');
+  const [newVarDefault, setNewVarDefault] = useState('');
+  const [newVarDesc, setNewVarDesc] = useState('');
+  const [isDragOverCanvas, setIsDragOverCanvas] = useState(false);
+
+  // Free drag state for nodes inside canvas
+  const [draggingNode, setDraggingNode] = useState<{
+    id: string;
+    offsetX: number;
+    offsetY: number;
+  } | null>(null);
+
+  // Manual edge connection drag state
+  const [connectingFrom, setConnectingFrom] = useState<{
+    sourceId: string;
+    sourceHandle: EdgeSourceHandle;
+    mouseX: number;
+    mouseY: number;
+  } | null>(null);
+  const [hoverTargetNodeId, setHoverTargetNodeId] = useState<string | null>(null);
+
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Canvas Zoom & Pan state (infinite translate + scale like n8n)
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [panning, setPanning] = useState<{
+    startX: number;
+    startY: number;
+    originPanX: number;
+    originPanY: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!panning) return;
+    const onMove = (e: globalThis.PointerEvent) => {
+      const dx = e.clientX - panning.startX;
+      const dy = e.clientY - panning.startY;
+      setPan({ x: panning.originPanX + dx, y: panning.originPanY + dy });
+    };
+    const onUp = () => setPanning(null);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+  }, [panning]);
+
+  // Agents & execution state
+  const [agents, setAgents] = useState<AgentApiDto[]>([]);
+  const [savingWorkflow, setSavingWorkflow] = useState(false);
+  const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
+  const [editorError, setEditorError] = useState<string | null>(null);
+
+  const [running, setRunning] = useState(false);
+  const [nodeStates, setNodeStates] = useState<Record<string, NodeRunState>>({});
+  const [consoleLog, setConsoleLog] = useState('');
+  const [consoleExpanded, setConsoleExpanded] = useState(false);
+  const [lastExecution, setLastExecution] = useState<AgentScriptStatusDto | null>(null);
+
+  const activeRunRef = useRef<{ agentUrl: string; executionId: string } | null>(null);
+  const cancelRequestedRef = useRef(false);
+
+  const loadWorkflows = async () => {
+    setLoadingWorkflows(true);
+    setListError(null);
+    try {
+      const list = await getWorkflows();
+      setSavedWorkflows(list);
+    } catch (err) {
+      setListError(err instanceof Error ? err.message : 'Erro ao carregar workflows.');
+    } finally {
+      setLoadingWorkflows(false);
+    }
+  };
+
+  const loadAgents = async () => {
+    try {
+      const list = await getAgentApis();
+      setAgents(list.filter((a) => a.active));
+    } catch {
+      // handled when executing
+    }
+  };
+
+  useEffect(() => {
+    loadWorkflows();
+    loadAgents();
+  }, []);
+
+  const openNewWorkflowEditor = () => {
+    setCurrentWorkflowId(null);
+    setWorkflowName('');
+    setNodes([]);
+    setEdges([]);
+    setVariables([]);
+    setSelectedNodeId(null);
+    setInspectorTab('node');
+    setCapturedOutputs({});
+    setExpandedVarIds({});
+    setAddingVariable(false);
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    setNodeStates({});
+    setConsoleLog('');
+    setLastExecution(null);
+    setEditorError(null);
+    setSaveSuccess(null);
+    setConsoleExpanded(false);
+    setEditorOpen(true);
+  };
+
+  const openExistingWorkflowEditor = (wf: WorkflowDto) => {
+    const graph = parseWorkflowGraph(wf.nodesJson);
+    setCurrentWorkflowId(wf.id);
+    setWorkflowName(wf.name);
+    setNodes(graph.nodes);
+    setEdges(graph.edges);
+    setVariables(graph.variables);
+    setSelectedNodeId(graph.nodes[0]?.id ?? null);
+    setInspectorTab('node');
+    setCapturedOutputs({});
+    setExpandedVarIds({});
+    setAddingVariable(false);
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    setNodeStates({});
+    setConsoleLog('');
+    setLastExecution(null);
+    setEditorError(null);
+    setSaveSuccess(null);
+    setConsoleExpanded(false);
+    setEditorOpen(true);
+  };
+
+  const closeEditor = () => {
+    if (running) return;
+    setEditorOpen(false);
+    loadWorkflows();
+  };
+
+  const handleDeleteFromList = async (wf: WorkflowDto) => {
+    if (!window.confirm(`Deseja realmente excluir o workflow "${wf.name}"?`)) return;
+    try {
+      await deleteWorkflow(wf.id);
+      await loadWorkflows();
+    } catch (err) {
+      setListError(err instanceof Error ? err.message : 'Erro ao excluir workflow.');
+    }
+  };
+
+  const downloadWorkflowJson = (name: string, graph: StoredFlowGraph) => {
+    const safeName = (name.trim() || 'workflow')
+      .toLowerCase()
+      .replace(/[^a-z0-9-_]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    const payload = {
+      format: 'run-qa-workflow',
+      version: 1,
+      name: name.trim() || 'Workflow',
+      exportedAt: new Date().toISOString(),
+      nodes: graph.nodes,
+      edges: graph.edges,
+      variables: graph.variables,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${safeName || 'workflow'}.runqa.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleImportFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setListError(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      const graphSource =
+        parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.graph
+          ? JSON.stringify(parsed.graph)
+          : text;
+      const graph = parseWorkflowGraph(graphSource);
+
+      if (graph.nodes.length === 0) {
+        setListError('O arquivo selecionado não contém nós de workflow válidos.');
+        return;
+      }
+
+      const importedName =
+        typeof parsed?.name === 'string' && parsed.name.trim()
+          ? parsed.name.trim()
+          : file.name.replace(/\.runqa\.json$/i, '').replace(/\.json$/i, '');
+
+      setCurrentWorkflowId(null);
+      setWorkflowName(importedName);
+      setNodes(graph.nodes);
+      setEdges(graph.edges);
+      setVariables(graph.variables);
+      setSelectedNodeId(graph.nodes[0]?.id ?? null);
+      setInspectorTab('node');
+      setCapturedOutputs({});
+      setExpandedVarIds({});
+      setAddingVariable(false);
+      setZoom(1);
+      setPan({ x: 0, y: 0 });
+      setNodeStates({});
+      setConsoleLog('');
+      setLastExecution(null);
+      setEditorError(null);
+      setSaveSuccess(
+        `Workflow "${importedName}" importado (${graph.nodes.length} nó(s)). Revise e clique em Salvar.`
+      );
+      setConsoleExpanded(false);
+      setEditorOpen(true);
+    } catch {
+      setListError('Arquivo JSON inválido. Selecione um arquivo exportado do Run-QA.');
+    }
+  };
+
+  const getStageCoords = (clientX: number, clientY: number) => {
+    const stage = stageRef.current;
+    if (!stage) return { x: 100, y: 100 };
+    const rect = stage.getBoundingClientRect();
+    return {
+      x: Math.round((clientX - rect.left) / zoom),
+      y: Math.round((clientY - rect.top) / zoom),
+    };
+  };
+
+  const applyZoom = (nextZoomRaw: number, focalClientX?: number, focalClientY?: number) => {
+    const nextZoom = Math.min(2, Math.max(0.35, Number(nextZoomRaw.toFixed(2))));
+    const vp = viewportRef.current;
+    if (vp && focalClientX !== undefined && focalClientY !== undefined) {
+      const vpRect = vp.getBoundingClientRect();
+      const offsetX = focalClientX - vpRect.left;
+      const offsetY = focalClientY - vpRect.top;
+      const stageX = (offsetX - pan.x) / zoom;
+      const stageY = (offsetY - pan.y) / zoom;
+      setZoom(nextZoom);
+      setPan({
+        x: Math.round(offsetX - stageX * nextZoom),
+        y: Math.round(offsetY - stageY * nextZoom),
+      });
+    } else {
+      setZoom(nextZoom);
+    }
+  };
+
+  const handleViewportWheel = (e: WheelEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.1 : 0.9;
+    applyZoom(zoom * factor, e.clientX, e.clientY);
+  };
+
+  const handleViewportPointerDown = (e: PointerEvent<HTMLDivElement>) => {
+    // Middle-click (scroll click, with or without Ctrl) or Ctrl + Left-click pans the workspace
+    if (e.button === 1 || (e.ctrlKey && e.button === 0)) {
+      e.preventDefault();
+      setPanning({
+        startX: e.clientX,
+        startY: e.clientY,
+        originPanX: pan.x,
+        originPanY: pan.y,
+      });
+    }
+  };
+
+  const handleViewportMouseDown = (e: MouseEvent<HTMLDivElement>) => {
+    // Prevent native browser middle-click autoscroll icon
+    if (e.button === 1) {
+      e.preventDefault();
+    }
+  };
+
+  const addNodeAt = (kind: NodeKind, x: number, y: number) => {
+    const id = createId();
+    const newNode: FlowNodeData =
+      kind === 'log'
+        ? {
+            id,
+            kind: 'log',
+            label: 'Log',
+            x,
+            y,
+            logPath: '/tmp/run-qa-flow.log',
+            logMode: 'append',
+            message: '',
+            selectedAgentId: agents[0]?.id ?? '',
+          }
+        : kind === 'http'
+          ? {
+              id,
+              kind: 'http',
+              label: 'Chamar API',
+              x,
+              y,
+              method: 'GET',
+              url: 'https://run-qa-agent.72-60-158-216.sslip.io/api/v1/public/health',
+              headersJson: '{}',
+              body: '',
+              timeoutSeconds: 30,
+              responseVariableName: '',
+              statusVariableName: '',
+            }
+          : kind === 'file'
+            ? {
+                id,
+                kind: 'file',
+                label: 'Arquivo',
+                x,
+                y,
+                selectedAgentId: agents[0]?.id ?? '',
+                action: 'READ',
+                path: '/tmp/exemplo.txt',
+                destinationPath: '',
+                content: '',
+                overwrite: true,
+                outputVariableName: '',
+              }
+            : kind === 'if'
+              ? {
+                  id,
+                  kind: 'if',
+                  label: 'IF (Condição)',
+                  x,
+                  y,
+                  combinator: 'AND',
+                  conditions: [
+                    {
+                      id: createId(),
+                      conditionType: 'INT_EQUALS',
+                      leftValue: '{{HTTP_STATUS}}',
+                      rightValue: '200',
+                      selectedAgentId: agents[0]?.id ?? '',
+                    },
+                  ],
+                }
+              : {
+                  id,
+                  kind: 'script',
+                  label: 'Executar Script',
+                  x,
+                  y,
+                  selectedAgentId: agents[0]?.id ?? '',
+                  shell: 'auto',
+                  script: 'echo "Executando via Run-QA Agent..."',
+                  workingDirectory: '',
+                  timeoutSeconds: 60,
+                  outputVariableName: '',
+                };
+
+    setNodes((prev) => [...prev, newNode]);
+    setSelectedNodeId(id);
+    setInspectorTab('node');
+    setEditorError(null);
+  };
+
+  const removeNode = (id: string) => {
+    setNodes((prev) => prev.filter((n) => n.id !== id));
+    setEdges((prev) => prev.filter((e) => e.source !== id && e.target !== id));
+    if (selectedNodeId === id) setSelectedNodeId(null);
+  };
+
+  const removeEdge = (edgeId: string) => {
+    setEdges((prev) => prev.filter((e) => e.id !== edgeId));
+  };
+
+  const updateNode = (
+    id: string,
+    patch:
+      | Partial<LogNodeData>
+      | Partial<ScriptNodeData>
+      | Partial<HttpNodeData>
+      | Partial<FileNodeData>
+      | Partial<IfNodeData>
+  ) => {
+    setNodes((prev) =>
+      prev.map((n) => (n.id === id ? ({ ...n, ...patch } as FlowNodeData) : n))
+    );
+  };
+
+  const openAddVariableForm = () => {
+    const nextNum = variables.length + 1;
+    setNewVarName(`VAR_${nextNum}`);
+    setNewVarScope('internal');
+    setNewVarType('string');
+    setNewVarDefault('');
+    setNewVarDesc('');
+    setAddingVariable(true);
+    setInspectorTab('variables');
+  };
+
+  const confirmAddVariable = () => {
+    const cleanName = newVarName.replace(/[^A-Za-z0-9_]/g, '').trim();
+    if (!cleanName) {
+      setEditorError('Informe um nome válido para a variável (apenas letras, números e _).');
+      return;
+    }
+    if (variables.some((v) => v.name.toLowerCase() === cleanName.toLowerCase())) {
+      setEditorError(`Já existe uma variável com o nome "${cleanName}".`);
+      return;
+    }
+    setEditorError(null);
+    const id = createId();
+    setVariables((prev) => [
+      ...prev,
+      {
+        id,
+        name: cleanName,
+        scope: newVarScope,
+        valueType: newVarType,
+        defaultValue: newVarDefault,
+        description: newVarDesc,
+      },
+    ]);
+    // Starts collapsed (retrátil) showing only the name
+    setExpandedVarIds((prev) => ({ ...prev, [id]: false }));
+    setAddingVariable(false);
+  };
+
+  const toggleVariableExpanded = (id: string) => {
+    setExpandedVarIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const updateVariable = (id: string, patch: Partial<FlowVariable>) => {
+    setVariables((prev) => prev.map((v) => (v.id === id ? { ...v, ...patch } : v)));
+  };
+
+  const removeVariable = (id: string) => {
+    setVariables((prev) => prev.filter((v) => v.id !== id));
+    setExpandedVarIds((prev) => {
+      const copy = { ...prev };
+      delete copy[id];
+      return copy;
+    });
+  };
+
+  // Palette Drag & Drop onto canvas
+  const handlePaletteDragStart = (e: DragEvent<HTMLDivElement>, kind: NodeKind) => {
+    e.dataTransfer.setData(DND_MIME, kind);
+    e.dataTransfer.setData('text/plain', kind);
+    e.dataTransfer.effectAllowed = 'copy';
+  };
+
+  const handleCanvasDragOver = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+    if (!isDragOverCanvas) setIsDragOverCanvas(true);
+  };
+
+  const handleCanvasDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setIsDragOverCanvas(false);
+    }
+  };
+
+  const handleCanvasDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setIsDragOverCanvas(false);
+    const kind = (e.dataTransfer.getData(DND_MIME) || e.dataTransfer.getData('text/plain')) as NodeKind;
+    if (kind === 'log' || kind === 'script' || kind === 'http' || kind === 'file' || kind === 'if') {
+      const coords = getStageCoords(e.clientX, e.clientY);
+      addNodeAt(kind, Math.max(16, coords.x - NODE_WIDTH / 2), Math.max(16, coords.y - NODE_HEIGHT / 2));
+    }
+  };
+
+  // Free node movement inside stage
+  const handleNodePointerDown = (e: PointerEvent<HTMLDivElement>, node: FlowNodeData) => {
+    if (e.button === 1 || e.ctrlKey) return;
+    if ((e.target as HTMLElement).closest('button')) return;
+    e.stopPropagation();
+    setSelectedNodeId(node.id);
+    if (running) return;
+    const coords = getStageCoords(e.clientX, e.clientY);
+    setDraggingNode({
+      id: node.id,
+      offsetX: coords.x - node.x,
+      offsetY: coords.y - node.y,
+    });
+  };
+
+  // Manual edge connection start (from output port)
+  const handleOutputPortPointerDown = (
+    e: PointerEvent<HTMLButtonElement>,
+    sourceId: string,
+    sourceHandle: EdgeSourceHandle = 'default'
+  ) => {
+    e.stopPropagation();
+    if (running) return;
+    const coords = getStageCoords(e.clientX, e.clientY);
+    setConnectingFrom({ sourceId, sourceHandle, mouseX: coords.x, mouseY: coords.y });
+  };
+
+  const handleStagePointerMove = (e: PointerEvent<HTMLDivElement>) => {
+    if (draggingNode) {
+      const coords = getStageCoords(e.clientX, e.clientY);
+      const nextX = Math.max(16, coords.x - draggingNode.offsetX);
+      const nextY = Math.max(16, coords.y - draggingNode.offsetY);
+      setNodes((prev) =>
+        prev.map((n) => (n.id === draggingNode.id ? { ...n, x: nextX, y: nextY } : n))
+      );
+      return;
+    }
+
+    if (connectingFrom) {
+      const coords = getStageCoords(e.clientX, e.clientY);
+      setConnectingFrom((prev) => (prev ? { ...prev, mouseX: coords.x, mouseY: coords.y } : null));
+    }
+  };
+
+  const completeConnection = (targetId: string) => {
+    if (!connectingFrom) return;
+    const { sourceId, sourceHandle } = connectingFrom;
+    if (sourceId !== targetId) {
+      setEdges((prev) => {
+        const exists = prev.some(
+          (ed) =>
+            ed.source === sourceId &&
+            ed.target === targetId &&
+            (ed.sourceHandle ?? 'default') === sourceHandle
+        );
+        if (exists) return prev;
+        return [...prev, { id: createId(), source: sourceId, target: targetId, sourceHandle }];
+      });
+    }
+    setConnectingFrom(null);
+    setHoverTargetNodeId(null);
+  };
+
+  const handleStagePointerUp = () => {
+    if (draggingNode) setDraggingNode(null);
+    if (connectingFrom) {
+      if (hoverTargetNodeId && hoverTargetNodeId !== connectingFrom.sourceId) {
+        completeConnection(hoverTargetNodeId);
+      } else {
+        setConnectingFrom(null);
+        setHoverTargetNodeId(null);
+      }
+    }
+  };
+
+  // Save workflow to backend
+  const handleSaveWorkflow = async () => {
+    setEditorError(null);
+    setSaveSuccess(null);
+    const trimmedName = workflowName.trim();
+    if (!trimmedName) {
+      setEditorError('Informe o nome do workflow na barra superior antes de salvar.');
+      return;
+    }
+    if (nodes.length === 0) {
+      setEditorError('Arraste pelo menos um nó para o canvas antes de salvar.');
+      return;
+    }
+
+    setSavingWorkflow(true);
+    try {
+      const nodesJson = JSON.stringify({ nodes, edges, variables });
+      const saved = currentWorkflowId
+        ? await updateWorkflow({ id: currentWorkflowId, name: trimmedName, nodesJson })
+        : await createWorkflow({ name: trimmedName, nodesJson, active: true });
+
+      setCurrentWorkflowId(saved.id);
+      setWorkflowName(saved.name);
+      setSaveSuccess(
+        currentWorkflowId
+          ? `Workflow "${saved.name}" atualizado com sucesso.`
+          : `Workflow "${saved.name}" salvo com sucesso.`
+      );
+    } catch (err) {
+      setEditorError(err instanceof Error ? err.message : 'Erro ao salvar workflow.');
+    } finally {
+      setSavingWorkflow(false);
+    }
+  };
+
+  // Execute workflow following manual edges
+  const pollUntilTerminal = async (
+    baseUrl: string,
+    executionId: string,
+    prefixOutput: string
+  ): Promise<AgentScriptStatusDto> => {
+    while (true) {
+      const status = await getAgentScriptStatus(baseUrl, executionId);
+      setLastExecution(status);
+      setConsoleLog(
+        prefixOutput + (status.combinedOutput || 'Aguardando saída do processo Linux...')
+      );
+
+      if (
+        status.status === 'SUCCEEDED' ||
+        status.status === 'FAILED' ||
+        status.status === 'TIMED_OUT' ||
+        status.status === 'CANCELLED'
+      ) {
+        return status;
+      }
+
+      await new Promise((resolve) => window.setTimeout(resolve, 750));
+    }
+  };
+
+  const handleRunFlow = async () => {
+    setEditorError(null);
+    setSaveSuccess(null);
+
+    if (nodes.length === 0) {
+      setEditorError('Arraste nós para o workflow antes de executar.');
+      return;
+    }
+
+    const hasRunnableWork = nodes.some(
+      (n) =>
+        n.kind === 'script' ||
+        n.kind === 'http' ||
+        n.kind === 'file' ||
+        n.kind === 'if' ||
+        (n.kind === 'log' && Boolean(n.message?.trim()))
+    );
+    if (!hasRunnableWork) {
+      setEditorError(
+        'Adicione um nó executável ("Executar Script", "Chamar API", "Arquivo", "IF" ou "Log" com mensagem).'
+      );
+      return;
+    }
+
+    for (const node of nodes) {
+      if (node.kind === 'log' && !node.logPath.trim()) {
+        setSelectedNodeId(node.id);
+        setEditorError('Informe o caminho do arquivo de log no nó "Log".');
+        return;
+      }
+      if (node.kind === 'http' && !node.url.trim()) {
+        setSelectedNodeId(node.id);
+        setEditorError('Informe a URL da API no nó "Chamar API".');
+        return;
+      }
+      if (node.kind === 'if') {
+        const rules = getIfConditions(node);
+        for (const rule of rules) {
+          if (isFileCondition(rule.conditionType) && !rule.leftValue.trim()) {
+            setSelectedNodeId(node.id);
+            setEditorError('Informe o caminho do arquivo/pasta na condição de arquivo do nó "IF".');
+            return;
+          }
+        }
+      }
+      if (node.kind === 'file') {
+        const agent = agents.find((a) => a.id === node.selectedAgentId);
+        if (!agent) {
+          setSelectedNodeId(node.id);
+          setEditorError('Selecione uma API Agente ativa no nó "Arquivo".');
+          return;
+        }
+        if (!node.path.trim()) {
+          setSelectedNodeId(node.id);
+          setEditorError('Informe o caminho do arquivo/pasta no nó "Arquivo".');
+          return;
+        }
+        if ((node.action === 'COPY' || node.action === 'MOVE') && !node.destinationPath?.trim()) {
+          setSelectedNodeId(node.id);
+          setEditorError('Informe o caminho de destino para copiar/mover no nó "Arquivo".');
+          return;
+        }
+      }
+      if (node.kind === 'script') {
+        const agent = agents.find((a) => a.id === node.selectedAgentId);
+        if (!agent) {
+          setSelectedNodeId(node.id);
+          setEditorError('Selecione uma API Agente ativa no nó "Executar Script".');
+          return;
+        }
+        if (!node.script.trim()) {
+          setSelectedNodeId(node.id);
+          setEditorError('Informe o script no nó "Executar Script".');
+          return;
+        }
+      }
+    }
+
+    const ordered = topologicalOrder(nodes, edges);
+    const incomingLogByNode = new Map<string, { logPath: string; logMode: LogMode }>();
+    const hasIfNode = nodes.some((n) => n.kind === 'if');
+    const incomingCount = new Map<string, number>();
+    for (const n of nodes) incomingCount.set(n.id, 0);
+    for (const e of edges) {
+      if (incomingCount.has(e.target)) {
+        incomingCount.set(e.target, (incomingCount.get(e.target) ?? 0) + 1);
+      }
+    }
+    const activeNodeIds = new Set<string>(
+      hasIfNode
+        ? nodes.filter((n) => (incomingCount.get(n.id) ?? 0) === 0).map((n) => n.id)
+        : nodes.map((n) => n.id)
+    );
+    const activateOutgoing = (sourceId: string, handleFilter?: EdgeSourceHandle) => {
+      for (const e of edges) {
+        if (e.source !== sourceId) continue;
+        if (handleFilter && (e.sourceHandle ?? 'default') !== handleFilter) continue;
+        activeNodeIds.add(e.target);
+      }
+    };
+
+    // Prepare runtime variables (Internal + Input defaults + Output fallbacks)
+    const runtimeVars: Record<string, string> = {};
+    const writableVarNames = new Set<string>();
+    const initialCaptured: Record<string, string> = {};
+    for (const v of variables) {
+      const cleanName = v.name.trim();
+      if (!cleanName) continue;
+      if (v.scope === 'input' || v.scope === 'internal') {
+        runtimeVars[cleanName] = v.defaultValue;
+      }
+      if (v.scope === 'internal' || v.scope === 'output') {
+        writableVarNames.add(cleanName);
+        if (v.defaultValue) {
+          initialCaptured[cleanName] = v.defaultValue;
+        }
+      }
+    }
+    setCapturedOutputs(initialCaptured);
+
+    cancelRequestedRef.current = false;
+    activeRunRef.current = null;
+    setRunning(true);
+    setConsoleExpanded(true);
+    setNodeStates({});
+    setLastExecution(null);
+
+    let accumulatedOutput = '';
+    if (Object.keys(runtimeVars).length > 0) {
+      accumulatedOutput += `[Variáveis Iniciais] ${Object.entries(runtimeVars)
+        .map(([k, val]) => `${k}=${val}`)
+        .join(', ')}\n`;
+    }
+    setConsoleLog(accumulatedOutput);
+
+    const runStartedAt = Date.now();
+    let auditExecutionId: string | null = null;
+    let finalAuditStatus: WorkflowExecutionStatus = 'SUCCEEDED';
+    let finalAuditError: string | null = null;
+
+    try {
+      const startedRecord = await startWorkflowExecution({
+        workflowId: currentWorkflowId,
+        workflowName: workflowName.trim() || 'Workflow sem nome',
+      });
+      auditExecutionId = startedRecord.id;
+    } catch {
+      // Non-blocking if audit endpoint is unreachable
+    }
+
+    try {
+      for (const node of ordered) {
+        if (cancelRequestedRef.current) {
+          finalAuditStatus = 'CANCELLED';
+          break;
+        }
+
+        if (!activeNodeIds.has(node.id)) {
+          continue;
+        }
+
+        setNodeStates((prev) => ({ ...prev, [node.id]: 'running' }));
+
+        if (node.kind === 'if') {
+          const rules = getIfConditions(node);
+          const combinator: IfCombinator = node.combinator ?? 'AND';
+          const results: boolean[] = [];
+          let failedAgentLookup = false;
+
+          accumulatedOutput += `\n[IF • ${node.label}] Avaliando ${rules.length} condição(ões) (${combinator}):\n`;
+
+          for (let rIdx = 0; rIdx < rules.length; rIdx++) {
+            const rule = rules[rIdx];
+            const cond = rule.conditionType;
+            let ruleResult = false;
+
+            if (isFileCondition(cond)) {
+              const ifAgent =
+                agents.find((a) => a.id === rule.selectedAgentId) ??
+                agents.find((a) =>
+                  nodes.some(
+                    (other) =>
+                      (other.kind === 'script' || other.kind === 'file') &&
+                      other.selectedAgentId === a.id
+                  )
+                ) ??
+                agents[0];
+
+              if (!ifAgent) {
+                setNodeStates((prev) => ({ ...prev, [node.id]: 'failed' }));
+                finalAuditStatus = 'FAILED';
+                finalAuditError = 'Nenhuma API Agente ativa disponível para verificar existência do arquivo.';
+                setEditorError(finalAuditError);
+                failedAgentLookup = true;
+                break;
+              }
+
+              const targetPath = resolveIfValue(rule.leftValue, runtimeVars).trim();
+              const fileRes = await executeAgentFileAction(resolveAgentBaseUrl(ifAgent), {
+                action: 'EXISTS',
+                path: targetPath,
+              });
+              const exists = Boolean(fileRes.exists);
+              ruleResult = cond === 'FILE_EXISTS' ? exists : !exists;
+              accumulatedOutput += `  #${rIdx + 1} ${IF_CONDITION_LABELS[cond]} ("${targetPath}") → ${
+                ruleResult ? 'TRUE' : 'FALSE'
+              }\n`;
+            } else {
+              const left = resolveIfValue(rule.leftValue, runtimeVars);
+              const right = resolveIfValue(rule.rightValue, runtimeVars);
+              const leftNum = Number(left.trim());
+              const rightNum = Number(right.trim());
+              const listLen = parseListLength(left);
+
+              switch (cond) {
+                case 'STRING_EQUALS':
+                  ruleResult = left === right;
+                  break;
+                case 'STRING_NOT_EQUALS':
+                  ruleResult = left !== right;
+                  break;
+                case 'STRING_CONTAINS':
+                  ruleResult = left.includes(right);
+                  break;
+                case 'STRING_NOT_CONTAINS':
+                  ruleResult = !left.includes(right);
+                  break;
+                case 'STRING_STARTS_WITH':
+                  ruleResult = left.startsWith(right);
+                  break;
+                case 'STRING_ENDS_WITH':
+                  ruleResult = left.endsWith(right);
+                  break;
+                case 'IS_EMPTY':
+                  ruleResult = left.trim().length === 0;
+                  break;
+                case 'IS_NOT_EMPTY':
+                  ruleResult = left.trim().length > 0;
+                  break;
+                case 'INT_EQUALS':
+                  ruleResult = !Number.isNaN(leftNum) && !Number.isNaN(rightNum) && leftNum === rightNum;
+                  break;
+                case 'INT_NOT_EQUALS':
+                  ruleResult = !Number.isNaN(leftNum) && !Number.isNaN(rightNum) && leftNum !== rightNum;
+                  break;
+                case 'INT_GREATER_THAN':
+                  ruleResult = !Number.isNaN(leftNum) && !Number.isNaN(rightNum) && leftNum > rightNum;
+                  break;
+                case 'INT_GREATER_OR_EQUAL':
+                  ruleResult = !Number.isNaN(leftNum) && !Number.isNaN(rightNum) && leftNum >= rightNum;
+                  break;
+                case 'INT_LESS_THAN':
+                  ruleResult = !Number.isNaN(leftNum) && !Number.isNaN(rightNum) && leftNum < rightNum;
+                  break;
+                case 'INT_LESS_OR_EQUAL':
+                  ruleResult = !Number.isNaN(leftNum) && !Number.isNaN(rightNum) && leftNum <= rightNum;
+                  break;
+                case 'LIST_LEN_EQUALS':
+                  ruleResult = !Number.isNaN(rightNum) && listLen === rightNum;
+                  break;
+                case 'LIST_LEN_GREATER_THAN':
+                  ruleResult = !Number.isNaN(rightNum) && listLen > rightNum;
+                  break;
+                case 'LIST_LEN_LESS_THAN':
+                  ruleResult = !Number.isNaN(rightNum) && listLen < rightNum;
+                  break;
+                case 'LIST_IS_EMPTY':
+                  ruleResult = listLen === 0;
+                  break;
+                case 'LIST_IS_NOT_EMPTY':
+                  ruleResult = listLen > 0;
+                  break;
+              }
+
+              accumulatedOutput += `  #${rIdx + 1} ${IF_CONDITION_LABELS[cond]} (A="${left}"${
+                isUnaryCondition(cond) ? '' : `, B="${right}"`
+              }) → ${ruleResult ? 'TRUE' : 'FALSE'}\n`;
+            }
+
+            results.push(ruleResult);
+          }
+
+          if (failedAgentLookup) break;
+
+          const finalResult =
+            combinator === 'OR' ? results.some(Boolean) : results.every(Boolean);
+          accumulatedOutput += `→ Resultado (${combinator}): ${
+            finalResult ? 'VERDADEIRO (Sim)' : 'FALSO (Não)'
+          }\n`;
+          setConsoleLog(accumulatedOutput);
+          setNodeStates((prev) => ({ ...prev, [node.id]: 'succeeded' }));
+          activateOutgoing(node.id, finalResult ? 'true' : 'false');
+          continue;
+        }
+
+        if (node.kind === 'log') {
+          const resolvedLogPath = substituteVariables(node.logPath.trim(), runtimeVars);
+          const resolvedMessage = node.message?.trim()
+            ? substituteVariables(node.message, runtimeVars)
+            : '';
+
+          // Write custom message cross-platform (Linux or Windows) via /api/v1/files/action
+          if (resolvedMessage) {
+            const logAgent =
+              agents.find((a) => a.id === node.selectedAgentId) ??
+              agents.find((a) =>
+                nodes.some(
+                  (other) =>
+                    (other.kind === 'script' || other.kind === 'file') &&
+                    other.selectedAgentId === a.id
+                )
+              ) ??
+              agents[0];
+
+            if (!logAgent) {
+              setNodeStates((prev) => ({ ...prev, [node.id]: 'failed' }));
+              finalAuditStatus = 'FAILED';
+              finalAuditError = 'Nenhuma API Agente ativa disponível para gravar no arquivo de log.';
+              setEditorError(finalAuditError);
+              break;
+            }
+
+            const baseUrl = resolveAgentBaseUrl(logAgent);
+            accumulatedOutput += `\n[Log • ${node.label}] Gravando em ${resolvedLogPath} (${logAgent.name})...\n`;
+            setConsoleLog(accumulatedOutput);
+
+            const fileRes = await executeAgentFileAction(baseUrl, {
+              action: node.logMode === 'overwrite' ? 'WRITE' : 'APPEND',
+              path: resolvedLogPath,
+              content: resolvedMessage + '\n',
+            });
+
+            accumulatedOutput += `${fileRes.message}\n${resolvedMessage}\n`;
+            setConsoleLog(accumulatedOutput);
+          } else {
+            accumulatedOutput += `[Log • ${node.label}] Arquivo configurado: ${resolvedLogPath} (${node.logMode})\n`;
+            setConsoleLog(accumulatedOutput);
+          }
+
+          const logConfig = {
+            logPath: resolvedLogPath,
+            logMode: resolvedMessage ? ('append' as LogMode) : node.logMode,
+          };
+          for (const edge of edges) {
+            if (edge.source === node.id) {
+              incomingLogByNode.set(edge.target, logConfig);
+            }
+          }
+          setNodeStates((prev) => ({ ...prev, [node.id]: 'succeeded' }));
+          activateOutgoing(node.id);
+          continue;
+        }
+
+        if (node.kind === 'file') {
+          const agent = agents.find((a) => a.id === node.selectedAgentId)!;
+          const baseUrl = resolveAgentBaseUrl(agent);
+          const resolvedPath = substituteVariables(node.path.trim(), runtimeVars);
+          const resolvedDest = node.destinationPath?.trim()
+            ? substituteVariables(node.destinationPath.trim(), runtimeVars)
+            : undefined;
+          const resolvedContent =
+            node.content !== undefined ? substituteVariables(node.content, runtimeVars) : undefined;
+
+          accumulatedOutput += `\n[Arquivo • ${node.label}] ${FILE_ACTION_LABELS[node.action]} em ${resolvedPath} (${agent.name})...\n`;
+          setConsoleLog(accumulatedOutput);
+
+          const res = await executeAgentFileAction(baseUrl, {
+            action: node.action,
+            path: resolvedPath,
+            destinationPath: resolvedDest,
+            content: resolvedContent,
+            overwrite: node.overwrite ?? true,
+          });
+
+          accumulatedOutput += `→ ${res.message}\n`;
+
+          const boundVar = node.outputVariableName?.trim();
+          if (boundVar) {
+            const targetVarDef = variables.find((v) => v.name.trim() === boundVar);
+            let valueToStore = '';
+            if (node.action === 'LIST_DIR' && res.entries) {
+              valueToStore =
+                targetVarDef?.valueType === 'list'
+                  ? JSON.stringify(res.entries)
+                  : res.entries.join('\n');
+            } else if (node.action === 'EXISTS') {
+              valueToStore =
+                targetVarDef?.valueType === 'int'
+                  ? res.exists
+                    ? '1'
+                    : '0'
+                  : String(Boolean(res.exists));
+            } else {
+              const raw = (res.content ?? res.message ?? '').trim();
+              if (targetVarDef?.valueType === 'list') {
+                valueToStore =
+                  raw.startsWith('[') && raw.endsWith(']')
+                    ? raw
+                    : JSON.stringify(
+                        raw
+                          .split(/\r?\n/)
+                          .map((l) => l.trim())
+                          .filter(Boolean)
+                      );
+              } else if (targetVarDef?.valueType === 'int') {
+                const parsedInt = Number.parseInt(raw, 10);
+                valueToStore = Number.isNaN(parsedInt) ? raw : String(parsedInt);
+              } else {
+                valueToStore = raw;
+              }
+            }
+
+            runtimeVars[boundVar] = valueToStore;
+            setCapturedOutputs((prev) => ({ ...prev, [boundVar]: valueToStore }));
+            accumulatedOutput += `[Variável Atualizada] ${boundVar}=${
+              valueToStore.length > 120 ? `${valueToStore.slice(0, 120)}...` : valueToStore
+            }\n`;
+          }
+
+          setConsoleLog(accumulatedOutput);
+          setNodeStates((prev) => ({ ...prev, [node.id]: 'succeeded' }));
+          activateOutgoing(node.id);
+          continue;
+        }
+
+        if (node.kind === 'http') {
+          const resolvedUrl = substituteVariables(node.url.trim(), runtimeVars);
+          const resolvedBody = node.body ? substituteVariables(node.body, runtimeVars) : '';
+          let parsedHeaders: Record<string, string> | undefined;
+
+          if (node.headersJson && node.headersJson.trim() && node.headersJson.trim() !== '{}') {
+            try {
+              const resolvedHeadersRaw = substituteVariables(node.headersJson.trim(), runtimeVars);
+              const obj = JSON.parse(resolvedHeadersRaw);
+              if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+                parsedHeaders = {};
+                for (const [k, v] of Object.entries(obj)) {
+                  parsedHeaders[k] = String(v);
+                }
+              }
+            } catch {
+              setNodeStates((prev) => ({ ...prev, [node.id]: 'failed' }));
+              finalAuditStatus = 'FAILED';
+              finalAuditError = `Headers JSON inválido no nó "${node.label}".`;
+              setEditorError(finalAuditError);
+              break;
+            }
+          }
+
+          accumulatedOutput += `\n[Chamar API • ${node.label}] ${node.method} ${resolvedUrl}\n`;
+          setConsoleLog(accumulatedOutput);
+
+          const res = await executeWorkflowHttpRequest({
+            method: node.method,
+            url: resolvedUrl,
+            headers: parsedHeaders,
+            body: resolvedBody || undefined,
+            timeoutSeconds: node.timeoutSeconds > 0 ? node.timeoutSeconds : 30,
+          });
+
+          if (!res.success || res.statusCode === null) {
+            accumulatedOutput += `[Erro HTTP] ${res.error || 'Falha ao conectar na API.'} (${res.durationMs}ms)\n`;
+            setConsoleLog(accumulatedOutput);
+            setNodeStates((prev) => ({ ...prev, [node.id]: 'failed' }));
+            finalAuditStatus = 'FAILED';
+            finalAuditError = `Falha em "${node.label}": ${res.error || 'Erro na requisição HTTP.'}`;
+            setEditorError(finalAuditError);
+            break;
+          }
+
+          const updatedVars: Record<string, string> = {};
+          const statusVar = node.statusVariableName?.trim();
+          if (statusVar) {
+            updatedVars[statusVar] = String(res.statusCode);
+          }
+
+          const respVar = node.responseVariableName?.trim();
+          if (respVar) {
+            const targetVarDef = variables.find((v) => v.name.trim() === respVar);
+            const rawResp = (res.responseBody ?? '').trim();
+            if (targetVarDef?.valueType === 'int') {
+              const parsedInt = Number.parseInt(rawResp, 10);
+              updatedVars[respVar] = Number.isNaN(parsedInt) ? rawResp : String(parsedInt);
+            } else {
+              updatedVars[respVar] = rawResp;
+            }
+          }
+
+          if (Object.keys(updatedVars).length > 0) {
+            Object.assign(runtimeVars, updatedVars);
+            setCapturedOutputs((prev) => ({ ...prev, ...updatedVars }));
+          }
+
+          const previewBody =
+            res.responseBody && res.responseBody.length > 600
+              ? `${res.responseBody.slice(0, 600)}... [truncado no console]`
+              : res.responseBody || '(corpo vazio)';
+
+          accumulatedOutput += `→ HTTP ${res.statusCode} (${res.durationMs}ms)\n${previewBody}\n`;
+          if (Object.keys(updatedVars).length > 0) {
+            accumulatedOutput += `[Variáveis Atualizadas] ${Object.entries(updatedVars)
+              .map(([k, val]) => `${k}=${val.length > 80 ? `${val.slice(0, 80)}...` : val}`)
+              .join(', ')}\n`;
+          }
+          setConsoleLog(accumulatedOutput);
+          setNodeStates((prev) => ({ ...prev, [node.id]: 'succeeded' }));
+          activateOutgoing(node.id);
+          continue;
+        }
+
+        // Propagate inherited log downstream too
+        const inheritedLog = incomingLogByNode.get(node.id) ?? null;
+        if (inheritedLog) {
+          for (const edge of edges) {
+            if (edge.source === node.id && !incomingLogByNode.has(edge.target)) {
+              incomingLogByNode.set(edge.target, inheritedLog);
+            }
+          }
+        }
+
+        const agent = agents.find((a) => a.id === node.selectedAgentId)!;
+        const baseUrl = resolveAgentBaseUrl(agent);
+
+        accumulatedOutput += `\n[Script • ${node.label}] Executando em ${agent.name} (${baseUrl})...\n`;
+        if (inheritedLog) {
+          accumulatedOutput += `→ Saída será gravada em: ${inheritedLog.logPath}\n`;
+        }
+        setConsoleLog(accumulatedOutput);
+
+        const resolvedUserScript = substituteVariables(node.script, runtimeVars);
+        const resolvedWorkdir = node.workingDirectory.trim()
+          ? substituteVariables(node.workingDirectory.trim(), runtimeVars)
+          : undefined;
+
+        const accepted = await executeAgentScript(baseUrl, {
+          script: resolvedUserScript,
+          workingDirectory: resolvedWorkdir,
+          timeoutSeconds: node.timeoutSeconds > 0 ? node.timeoutSeconds : 60,
+          environment: Object.keys(runtimeVars).length > 0 ? runtimeVars : undefined,
+          shell: node.shell && node.shell !== 'auto' ? node.shell : undefined,
+        });
+
+        activeRunRef.current = { agentUrl: baseUrl, executionId: accepted.executionId };
+        const finished = await pollUntilTerminal(baseUrl, accepted.executionId, accumulatedOutput);
+        activeRunRef.current = null;
+
+        // Cross-platform log persistence (works identically on Linux & Windows agents!)
+        if (inheritedLog) {
+          const ts = new Date().toISOString();
+          const logBlock = [
+            `===== [RUN-QA] ${node.label} (${ts}) =====`,
+            finished.combinedOutput || '(sem saída)',
+            `===== [FIM exit=${finished.exitCode ?? '-'}] =====`,
+            '',
+          ].join('\n');
+          await executeAgentFileAction(baseUrl, {
+            action: inheritedLog.logMode === 'overwrite' ? 'WRITE' : 'APPEND',
+            path: inheritedLog.logPath,
+            content: logBlock,
+          });
+        }
+
+        accumulatedOutput += (finished.combinedOutput || '(sem saída no terminal)') + '\n';
+        accumulatedOutput += `[Finalizado] status=${finished.status} exitCode=${finished.exitCode ?? '-'}\n`;
+
+        // Capture declared internal/output variables emitted by the script
+        const extracted = extractOutputsFromLog(finished.combinedOutput || '', writableVarNames);
+
+        // If the Script Linux node is mapped to a variable (Internal or Output), save the script output directly to it
+        const boundVar = node.outputVariableName?.trim();
+        if (boundVar) {
+          const rawOut = (finished.stdout || finished.combinedOutput || '').trim();
+          const targetVarDef = variables.find((v) => v.name.trim() === boundVar);
+          if (targetVarDef?.valueType === 'list') {
+            if (rawOut.startsWith('[') && rawOut.endsWith(']')) {
+              extracted[boundVar] = rawOut;
+            } else {
+              const items = rawOut
+                .split(/\r?\n/)
+                .map((l) => l.trim())
+                .filter(Boolean);
+              extracted[boundVar] = JSON.stringify(items);
+            }
+          } else if (targetVarDef?.valueType === 'int') {
+            const parsedInt = Number.parseInt(rawOut, 10);
+            extracted[boundVar] = Number.isNaN(parsedInt) ? rawOut : String(parsedInt);
+          } else {
+            extracted[boundVar] = rawOut;
+          }
+        }
+
+        if (Object.keys(extracted).length > 0) {
+          Object.assign(runtimeVars, extracted);
+          setCapturedOutputs((prev) => ({ ...prev, ...extracted }));
+          accumulatedOutput += `[Variáveis Atualizadas] ${Object.entries(extracted)
+            .map(([k, val]) => `${k}=${val}`)
+            .join(', ')}\n`;
+        }
+
+        setConsoleLog(accumulatedOutput);
+
+        if (finished.status === 'SUCCEEDED') {
+          setNodeStates((prev) => ({ ...prev, [node.id]: 'succeeded' }));
+          activateOutgoing(node.id);
+        } else {
+          setNodeStates((prev) => ({ ...prev, [node.id]: 'failed' }));
+          finalAuditStatus = finished.status === 'CANCELLED' ? 'CANCELLED' : 'FAILED';
+          finalAuditError = `Fluxo interrompido em "${node.label}" (${finished.status}).`;
+          setEditorError(finalAuditError);
+          break;
+        }
+      }
+    } catch (err) {
+      finalAuditStatus = 'FAILED';
+      finalAuditError = err instanceof Error ? err.message : 'Erro ao executar fluxo.';
+      setEditorError(finalAuditError);
+    } finally {
+      activeRunRef.current = null;
+      setRunning(false);
+      if (auditExecutionId) {
+        finishWorkflowExecution(auditExecutionId, {
+          status: cancelRequestedRef.current ? 'CANCELLED' : finalAuditStatus,
+          consoleOutput: accumulatedOutput,
+          errorMessage: finalAuditError,
+          durationMs: Date.now() - runStartedAt,
+        }).catch(() => {});
+      }
+    }
+  };
+
+  const handleCancelFlow = async () => {
+    cancelRequestedRef.current = true;
+    const current = activeRunRef.current;
+    if (!current) return;
+    try {
+      const cancelled = await cancelAgentScript(current.agentUrl, current.executionId);
+      setLastExecution(cancelled);
+    } catch (err) {
+      setEditorError(err instanceof Error ? err.message : 'Erro ao cancelar execução.');
+    }
+  };
+
+  const selectedNode = nodes.find((n) => n.id === selectedNodeId) ?? null;
+  const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+
+  const renderStatusIcon = (state: NodeRunState | undefined) => {
+    if (state === 'running') return <Clock size={15} color="#0284c7" />;
+    if (state === 'succeeded') return <CheckCircle2 size={15} color="#15803d" />;
+    if (state === 'failed') return <XCircle size={15} color="#b91c1c" />;
+    return null;
+  };
+
+  return (
+    <>
+      {/* VIEW 1: Lista de Workflows */}
+      <section className="sei-card">
+        <div className="sei-card-header" style={{ marginBottom: 0 }}>
+          <div>
+            <h1 className="sei-section-title">Fluxos (Workflows)</h1>
+            <p className="sei-section-subtitle">
+              Gerencie os fluxos de automação Linux salvos ou crie um novo workflow visual.
+            </p>
+          </div>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <input
+              ref={importInputRef}
+              type="file"
+              accept=".json,application/json"
+              style={{ display: 'none' }}
+              onChange={handleImportFileChange}
+            />
+            <button type="button" className="sei-btn sei-btn-secondary" onClick={loadWorkflows}>
+              <RefreshCw size={15} />
+              Atualizar
+            </button>
+            <button
+              type="button"
+              className="sei-btn sei-btn-secondary"
+              onClick={() => importInputRef.current?.click()}
+            >
+              <Upload size={15} />
+              Importar
+            </button>
+            <button type="button" className="sei-btn sei-btn-primary" onClick={openNewWorkflowEditor}>
+              <Plus size={15} />
+              Criar Workflow
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <section className="sei-card">
+        <div className="sei-card-header">
+          <h2 className="sei-card-title">Workflows Salvos ({savedWorkflows.length})</h2>
+        </div>
+
+        {listError && (
+          <div className="sei-alert sei-alert-error" style={{ marginBottom: 14 }}>
+            {listError}
+          </div>
+        )}
+
+        <div className="sei-table-wrap">
+          <table className="sei-table">
+            <thead>
+              <tr>
+                <th>Nome do Workflow</th>
+                <th>Nós</th>
+                <th>Conexões</th>
+                <th>Variáveis</th>
+                <th>Criado por</th>
+                <th>Atualizado em</th>
+                <th style={{ textAlign: 'right' }}>Ações</th>
+              </tr>
+            </thead>
+            <tbody>
+              {loadingWorkflows ? (
+                <tr>
+                  <td colSpan={7} style={{ textAlign: 'center', color: 'var(--muted)' }}>
+                    Carregando workflows...
+                  </td>
+                </tr>
+              ) : savedWorkflows.length === 0 ? (
+                <tr>
+                  <td colSpan={7} style={{ textAlign: 'center', color: 'var(--muted)' }}>
+                    Nenhum workflow salvo ainda. Clique em <strong>Criar Workflow</strong> para montar o primeiro.
+                  </td>
+                </tr>
+              ) : (
+                savedWorkflows.map((wf) => {
+                  const graph = parseWorkflowGraph(wf.nodesJson);
+                  const intCount = graph.variables.filter((v) => v.scope === 'internal').length;
+                  const inCount = graph.variables.filter((v) => v.scope === 'input').length;
+                  const outCount = graph.variables.filter((v) => v.scope === 'output').length;
+                  return (
+                    <tr key={wf.id}>
+                      <td style={{ fontWeight: 600 }}>{wf.name}</td>
+                      <td>{graph.nodes.length}</td>
+                      <td>{graph.edges.length}</td>
+                      <td>
+                        <span className="flow-var-badge flow-var-badge--internal" style={{ marginRight: 4 }}>
+                          {intCount} int
+                        </span>
+                        <span className="flow-var-badge flow-var-badge--input" style={{ marginRight: 4 }}>
+                          {inCount} in
+                        </span>
+                        <span className="flow-var-badge flow-var-badge--output">{outCount} out</span>
+                      </td>
+                      <td style={{ color: 'var(--muted)' }}>{wf.createdBy || '—'}</td>
+                      <td style={{ color: 'var(--muted)' }}>
+                        {new Date(wf.updatedAt).toLocaleString('pt-BR')}
+                      </td>
+                      <td style={{ textAlign: 'right' }}>
+                        <ActionMenu
+                          ariaLabel={`Opções do workflow ${wf.name}`}
+                          items={[
+                            {
+                              label: 'Abrir Workflow',
+                              icon: <Edit2 size={14} />,
+                              onClick: () => openExistingWorkflowEditor(wf),
+                            },
+                            {
+                              label: 'Exportar (.json)',
+                              icon: <Download size={14} />,
+                              onClick: () => downloadWorkflowJson(wf.name, graph),
+                            },
+                            {
+                              label: 'Excluir',
+                              icon: <Trash2 size={14} />,
+                              danger: true,
+                              onClick: () => handleDeleteFromList(wf),
+                            },
+                          ]}
+                        />
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* VIEW 2: Editor Fullscreen de Workflow */}
+      {editorOpen && (
+        <div className="flow-editor-overlay" role="dialog" aria-modal="true">
+          {/* Topbar do Editor */}
+          <header className="flow-editor-topbar">
+            <div className="flow-editor-topbar-left">
+              <button
+                type="button"
+                className="sei-btn sei-btn-ghost-light sei-btn-sm"
+                onClick={closeEditor}
+                disabled={running}
+              >
+                <ArrowLeft size={15} />
+                Voltar
+              </button>
+              <input
+                type="text"
+                className="flow-editor-name-input"
+                value={workflowName}
+                onChange={(e) => setWorkflowName(e.target.value)}
+                placeholder="Nome do Workflow (ex.: Deploy + Log)"
+                disabled={running}
+              />
+            </div>
+
+            <div className="flow-editor-topbar-right">
+              <button
+                type="button"
+                className="sei-btn sei-btn-ghost-light sei-btn-sm"
+                onClick={() => setInspectorTab((t) => (t === 'variables' ? 'node' : 'variables'))}
+              >
+                <Sliders size={15} />
+                Variáveis ({variables.length})
+              </button>
+
+              <button
+                type="button"
+                className="sei-btn sei-btn-ghost-light sei-btn-sm"
+                onClick={() => downloadWorkflowJson(workflowName, { nodes, edges, variables })}
+                disabled={nodes.length === 0}
+                title="Exportar workflow como arquivo JSON"
+              >
+                <Download size={15} />
+                Exportar
+              </button>
+
+              <button
+                type="button"
+                className="sei-btn sei-btn-ghost-light sei-btn-sm"
+                onClick={handleSaveWorkflow}
+                disabled={running || savingWorkflow || nodes.length === 0}
+              >
+                <Save size={15} />
+                {savingWorkflow
+                  ? 'Salvando...'
+                  : currentWorkflowId
+                    ? 'Atualizar'
+                    : 'Salvar'}
+              </button>
+
+              {running ? (
+                <button
+                  type="button"
+                  className="sei-btn sei-btn-danger sei-btn-sm"
+                  onClick={handleCancelFlow}
+                >
+                  <Square size={14} />
+                  Cancelar
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="sei-btn sei-btn-secondary sei-btn-sm"
+                  onClick={handleRunFlow}
+                  disabled={nodes.length === 0}
+                >
+                  <Play size={14} />
+                  Executar Fluxo
+                </button>
+              )}
+            </div>
+          </header>
+
+          {(editorError || saveSuccess) && (
+            <div className="flow-editor-banner">
+              {editorError && (
+                <div className="sei-alert sei-alert-error" style={{ padding: '7px 12px' }}>
+                  <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+                  <span>{editorError}</span>
+                </div>
+              )}
+              {saveSuccess && (
+                <div className="sei-alert sei-alert-success" style={{ padding: '7px 12px' }}>
+                  <CheckCircle2 size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+                  <span>{saveSuccess}</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Corpo 3 colunas: Menu Interno de Nós + Canvas Livre Grande + Inspector */}
+          <div className="flow-editor-workspace">
+            {/* Menu Interno de Nós */}
+            <aside className="flow-palette">
+              <h2 className="sei-card-title">Nós Disponíveis</h2>
+              <p className="flow-palette-hint">
+                Arraste os nós para o canvas, mova livremente e <strong>arraste da bolinha direita</strong>{' '}
+                para ligar a seta a outro nó.
+              </p>
+
+              <div
+                className="flow-palette-item"
+                draggable={!running}
+                onDragStart={(e) => handlePaletteDragStart(e, 'log')}
+              >
+                <GripVertical size={15} color="#94a3b8" />
+                <div className="flow-node-icon flow-node-icon--log">
+                  <FileText size={15} />
+                </div>
+                <div className="flow-palette-item-info">
+                  <div className="flow-palette-item-title">Log</div>
+                  <div className="flow-palette-item-desc">Linux &amp; Windows</div>
+                </div>
+                <button
+                  type="button"
+                  className="sei-btn sei-btn-secondary sei-btn-sm"
+                  style={{ padding: '4px 6px' }}
+                  onClick={() => addNodeAt('log', 80 + nodes.length * 40, 110 + nodes.length * 30)}
+                  disabled={running}
+                  title="Adicionar nó Log"
+                >
+                  <Plus size={13} />
+                </button>
+              </div>
+
+              <div
+                className="flow-palette-item"
+                draggable={!running}
+                onDragStart={(e) => handlePaletteDragStart(e, 'script')}
+              >
+                <GripVertical size={15} color="#94a3b8" />
+                <div className="flow-node-icon flow-node-icon--script">
+                  <Terminal size={15} />
+                </div>
+                <div className="flow-palette-item-info">
+                  <div className="flow-palette-item-title">Executar Script</div>
+                  <div className="flow-palette-item-desc">Bash / PowerShell / CMD</div>
+                </div>
+                <button
+                  type="button"
+                  className="sei-btn sei-btn-secondary sei-btn-sm"
+                  style={{ padding: '4px 6px' }}
+                  onClick={() => addNodeAt('script', 400 + nodes.length * 40, 110 + nodes.length * 30)}
+                  disabled={running}
+                  title="Adicionar nó Executar Script"
+                >
+                  <Plus size={13} />
+                </button>
+              </div>
+
+              <div
+                className="flow-palette-item"
+                draggable={!running}
+                onDragStart={(e) => handlePaletteDragStart(e, 'file')}
+              >
+                <GripVertical size={15} color="#94a3b8" />
+                <div className="flow-node-icon flow-node-icon--file">
+                  <FolderOpen size={15} />
+                </div>
+                <div className="flow-palette-item-info">
+                  <div className="flow-palette-item-title">Arquivo</div>
+                  <div className="flow-palette-item-desc">Ler, criar, mover, excluir</div>
+                </div>
+                <button
+                  type="button"
+                  className="sei-btn sei-btn-secondary sei-btn-sm"
+                  style={{ padding: '4px 6px' }}
+                  onClick={() => addNodeAt('file', 220 + nodes.length * 40, 260 + nodes.length * 30)}
+                  disabled={running}
+                  title="Adicionar nó Arquivo"
+                >
+                  <Plus size={13} />
+                </button>
+              </div>
+
+              <div
+                className="flow-palette-item"
+                draggable={!running}
+                onDragStart={(e) => handlePaletteDragStart(e, 'http')}
+              >
+                <GripVertical size={15} color="#94a3b8" />
+                <div className="flow-node-icon flow-node-icon--http">
+                  <Globe size={15} />
+                </div>
+                <div className="flow-palette-item-info">
+                  <div className="flow-palette-item-title">Chamar API</div>
+                  <div className="flow-palette-item-desc">Requisição HTTP / REST</div>
+                </div>
+                <button
+                  type="button"
+                  className="sei-btn sei-btn-secondary sei-btn-sm"
+                  style={{ padding: '4px 6px' }}
+                  onClick={() => addNodeAt('http', 260 + nodes.length * 40, 220 + nodes.length * 30)}
+                  disabled={running}
+                  title="Adicionar nó Chamar API"
+                >
+                  <Plus size={13} />
+                </button>
+              </div>
+
+              <div
+                className="flow-palette-item"
+                draggable={!running}
+                onDragStart={(e) => handlePaletteDragStart(e, 'if')}
+              >
+                <GripVertical size={15} color="#94a3b8" />
+                <div className="flow-node-icon flow-node-icon--if">
+                  <GitBranch size={15} />
+                </div>
+                <div className="flow-palette-item-info">
+                  <div className="flow-palette-item-title">IF (Condição)</div>
+                  <div className="flow-palette-item-desc">Desvio Sim / Não</div>
+                </div>
+                <button
+                  type="button"
+                  className="sei-btn sei-btn-secondary sei-btn-sm"
+                  style={{ padding: '4px 6px' }}
+                  onClick={() => addNodeAt('if', 300 + nodes.length * 40, 180 + nodes.length * 30)}
+                  disabled={running}
+                  title="Adicionar nó IF"
+                >
+                  <Plus size={13} />
+                </button>
+              </div>
+            </aside>
+
+            {/* Canvas Livre Grande (com Zoom no Scroll e Pan livre com Click do Scroll / Ctrl+Arrastar) */}
+            <div
+              ref={viewportRef}
+              className={`flow-canvas-viewport ${
+                isDragOverCanvas ? 'flow-canvas-viewport--dragover' : ''
+              } ${panning ? 'flow-canvas-viewport--panning' : ''}`}
+              style={{
+                backgroundPosition: `${pan.x}px ${pan.y}px`,
+                backgroundSize: `${Math.max(10, Math.round(20 * zoom))}px ${Math.max(10, Math.round(20 * zoom))}px`,
+              }}
+              onDragOver={handleCanvasDragOver}
+              onDragLeave={handleCanvasDragLeave}
+              onDrop={handleCanvasDrop}
+              onWheel={handleViewportWheel}
+              onPointerDown={handleViewportPointerDown}
+              onMouseDown={handleViewportMouseDown}
+              onAuxClick={(e) => {
+                if (e.button === 1) e.preventDefault();
+              }}
+            >
+              <div
+                ref={stageRef}
+                className="flow-canvas-stage"
+                style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
+                onPointerMove={handleStagePointerMove}
+                onPointerUp={handleStagePointerUp}
+                onClick={() => setSelectedNodeId(null)}
+              >
+                {nodes.length === 0 && (
+                  <div className="flow-empty-overlay">
+                    <Workflow size={36} color="#94a3b8" />
+                    <strong>Arraste seus nós para começar</strong>
+                    <span>
+                      Solte <strong>Log</strong> e <strong>Script Linux</strong> aqui, posicione onde
+                      quiser e arraste a bolinha da direita de um nó até outro nó para conectar a seta.
+                    </span>
+                  </div>
+                )}
+
+                {/* Camada SVG das Conexões (Setas) */}
+                <svg className="flow-svg-layer">
+                  <defs>
+                    <marker
+                      id="edge-arrow-default"
+                      viewBox="0 0 10 10"
+                      refX="8"
+                      refY="5"
+                      markerWidth="7"
+                      markerHeight="7"
+                      orient="auto-start-reverse"
+                    >
+                      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b" />
+                    </marker>
+                    <marker
+                      id="edge-arrow-active"
+                      viewBox="0 0 10 10"
+                      refX="8"
+                      refY="5"
+                      markerWidth="7"
+                      markerHeight="7"
+                      orient="auto-start-reverse"
+                    >
+                      <path d="M 0 1 L 10 5 L 0 9 z" fill="#003366" />
+                    </marker>
+                    <marker
+                      id="edge-arrow-done"
+                      viewBox="0 0 10 10"
+                      refX="8"
+                      refY="5"
+                      markerWidth="7"
+                      markerHeight="7"
+                      orient="auto-start-reverse"
+                    >
+                      <path d="M 0 1 L 10 5 L 0 9 z" fill="#15803d" />
+                    </marker>
+                  </defs>
+
+                  {edges.map((edge) => {
+                    const src = nodeMap.get(edge.source);
+                    const tgt = nodeMap.get(edge.target);
+                    if (!src || !tgt) return null;
+
+                    const x1 = src.x + NODE_WIDTH;
+                    const y1 =
+                      edge.sourceHandle === 'true'
+                        ? src.y + NODE_HEIGHT * 0.34
+                        : edge.sourceHandle === 'false'
+                          ? src.y + NODE_HEIGHT * 0.68
+                          : src.y + NODE_HEIGHT / 2;
+                    const x2 = tgt.x;
+                    const y2 = tgt.y + NODE_HEIGHT / 2;
+
+                    const srcState = nodeStates[src.id];
+                    const tgtState = nodeStates[tgt.id];
+                    const cls =
+                      tgtState === 'running'
+                        ? 'active'
+                        : srcState === 'succeeded' && tgtState === 'succeeded'
+                          ? 'done'
+                          : '';
+                    const strokeOverride =
+                      !cls && edge.sourceHandle === 'true'
+                        ? '#15803d'
+                        : !cls && edge.sourceHandle === 'false'
+                          ? '#b91c1c'
+                          : undefined;
+                    const marker =
+                      cls === 'active'
+                        ? 'url(#edge-arrow-active)'
+                        : cls === 'done'
+                          ? 'url(#edge-arrow-done)'
+                          : 'url(#edge-arrow-default)';
+
+                    return (
+                      <path
+                        key={edge.id}
+                        d={bezierPath(x1, y1, x2, y2)}
+                        className={`flow-edge-path ${cls}`}
+                        style={strokeOverride ? { stroke: strokeOverride } : undefined}
+                        markerEnd={marker}
+                      />
+                    );
+                  })}
+
+                  {/* Prévia da seta sendo arrastada manualmente */}
+                  {connectingFrom && (() => {
+                    const src = nodeMap.get(connectingFrom.sourceId);
+                    if (!src) return null;
+                    const x1 = src.x + NODE_WIDTH;
+                    const y1 =
+                      connectingFrom.sourceHandle === 'true'
+                        ? src.y + NODE_HEIGHT * 0.34
+                        : connectingFrom.sourceHandle === 'false'
+                          ? src.y + NODE_HEIGHT * 0.68
+                          : src.y + NODE_HEIGHT / 2;
+                    return (
+                      <path
+                        d={bezierPath(x1, y1, connectingFrom.mouseX, connectingFrom.mouseY)}
+                        className="flow-edge-path draft"
+                        markerEnd="url(#edge-arrow-active)"
+                      />
+                    );
+                  })()}
+                </svg>
+
+                {/* Botões X no meio de cada conexão para desconectar */}
+                {!running &&
+                  edges.map((edge) => {
+                    const src = nodeMap.get(edge.source);
+                    const tgt = nodeMap.get(edge.target);
+                    if (!src || !tgt) return null;
+                    const srcY =
+                      edge.sourceHandle === 'true'
+                        ? src.y + NODE_HEIGHT * 0.34
+                        : edge.sourceHandle === 'false'
+                          ? src.y + NODE_HEIGHT * 0.68
+                          : src.y + NODE_HEIGHT / 2;
+                    const midX = (src.x + NODE_WIDTH + tgt.x) / 2;
+                    const midY = (srcY + tgt.y + NODE_HEIGHT / 2) / 2;
+                    return (
+                      <button
+                        key={`del-${edge.id}`}
+                        type="button"
+                        className="flow-edge-delete-btn"
+                        style={{ left: midX, top: midY }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          removeEdge(edge.id);
+                        }}
+                        title="Remover conexão"
+                        aria-label="Remover conexão"
+                      >
+                        <X size={11} />
+                      </button>
+                    );
+                  })}
+
+                {/* Nós posicionáveis livremente */}
+                {nodes.map((node) => {
+                  const state = nodeStates[node.id] ?? 'idle';
+                  const stateClass = state === 'idle' ? '' : state;
+                  const isTargetHighlight =
+                    connectingFrom !== null &&
+                    connectingFrom.sourceId !== node.id &&
+                    hoverTargetNodeId === node.id;
+                  const agent =
+                    node.kind === 'script' || node.kind === 'file'
+                      ? agents.find((a) => a.id === node.selectedAgentId)
+                      : null;
+
+                  return (
+                    <div
+                      key={node.id}
+                      className={`flow-free-node ${selectedNodeId === node.id ? 'selected' : ''} ${stateClass} ${
+                        isTargetHighlight ? 'connect-target' : ''
+                      }`}
+                      style={{ left: node.x, top: node.y }}
+                      onPointerDown={(e) => handleNodePointerDown(e, node)}
+                      onPointerEnter={() => {
+                        if (connectingFrom && connectingFrom.sourceId !== node.id) {
+                          setHoverTargetNodeId(node.id);
+                        }
+                      }}
+                      onPointerLeave={() => {
+                        if (hoverTargetNodeId === node.id) {
+                          setHoverTargetNodeId(null);
+                        }
+                      }}
+                      onPointerUp={(e) => {
+                        if (connectingFrom && connectingFrom.sourceId !== node.id) {
+                          e.stopPropagation();
+                          completeConnection(node.id);
+                        }
+                      }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelectedNodeId(node.id);
+                        setInspectorTab('node');
+                      }}
+                    >
+                      {/* Porta de Entrada (Esquerda) */}
+                      <button
+                        type="button"
+                        className="flow-port flow-port--in"
+                        title="Entrada: solte uma seta aqui para conectar"
+                        onPointerUp={(e) => {
+                          if (connectingFrom && connectingFrom.sourceId !== node.id) {
+                            e.stopPropagation();
+                            completeConnection(node.id);
+                          }
+                        }}
+                      />
+
+                      {/* Porta(s) de Saída (Direita) */}
+                      {node.kind === 'if' ? (
+                        <>
+                          <span className="flow-port-tag flow-port-tag--true">Sim</span>
+                          <button
+                            type="button"
+                            className="flow-port flow-port--true"
+                            title="Saída VERDADEIRO (Sim): arraste até o próximo nó"
+                            onPointerDown={(e) => handleOutputPortPointerDown(e, node.id, 'true')}
+                          />
+                          <span className="flow-port-tag flow-port-tag--false">Não</span>
+                          <button
+                            type="button"
+                            className="flow-port flow-port--false"
+                            title="Saída FALSO (Não): arraste até o próximo nó"
+                            onPointerDown={(e) => handleOutputPortPointerDown(e, node.id, 'false')}
+                          />
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="flow-port flow-port--out"
+                          title="Saída: clique e arraste até outro nó para conectar"
+                          onPointerDown={(e) => handleOutputPortPointerDown(e, node.id, 'default')}
+                        />
+                      )}
+
+                      {!running && (
+                        <button
+                          type="button"
+                          className="flow-node-remove"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            removeNode(node.id);
+                          }}
+                          title="Remover nó"
+                          aria-label="Remover nó"
+                        >
+                          <X size={12} />
+                        </button>
+                      )}
+
+                      <div className="flow-node-header">
+                        <div className="flow-node-title-wrap">
+                          <div
+                            className={`flow-node-icon ${
+                              node.kind === 'log'
+                                ? 'flow-node-icon--log'
+                                : node.kind === 'http'
+                                  ? 'flow-node-icon--http'
+                                  : node.kind === 'file'
+                                    ? 'flow-node-icon--file'
+                                    : node.kind === 'if'
+                                      ? 'flow-node-icon--if'
+                                      : 'flow-node-icon--script'
+                            }`}
+                          >
+                            {node.kind === 'log' ? (
+                              <FileText size={16} />
+                            ) : node.kind === 'http' ? (
+                              <Globe size={16} />
+                            ) : node.kind === 'file' ? (
+                              <FolderOpen size={16} />
+                            ) : node.kind === 'if' ? (
+                              <GitBranch size={16} />
+                            ) : (
+                              <Terminal size={16} />
+                            )}
+                          </div>
+                          <div>
+                            <div className="flow-node-title">{node.label}</div>
+                            <div className="flow-node-type">
+                              {node.kind === 'log'
+                                ? 'Arquivo de Log'
+                                : node.kind === 'http'
+                                  ? `HTTP ${node.method}`
+                                  : node.kind === 'file'
+                                    ? FILE_ACTION_LABELS[node.action]
+                                    : node.kind === 'if'
+                                      ? 'Condição (IF)'
+                                      : `Script (${node.shell || 'auto'})`}
+                            </div>
+                          </div>
+                        </div>
+                        {renderStatusIcon(state)}
+                      </div>
+
+                      <div className="flow-node-body">
+                        {node.kind === 'log' ? (
+                          <>
+                            <div className="flow-node-preview" title={node.logPath}>
+                              {node.logPath || '(sem caminho)'}
+                            </div>
+                            <div className="flow-node-meta">
+                              <span>
+                                {node.logMode === 'append' ? 'Acrescentar (>>)' : 'Sobrescrever (>)'}
+                              </span>
+                              <span>Log</span>
+                            </div>
+                          </>
+                        ) : node.kind === 'http' ? (
+                          <>
+                            <div className="flow-node-preview" title={node.url}>
+                              {node.method} {node.url || '(sem URL)'}
+                            </div>
+                            <div className="flow-node-meta">
+                              <span>
+                                {node.statusVariableName ? `status → ${node.statusVariableName}` : `${node.timeoutSeconds}s`}
+                              </span>
+                              <span>
+                                {node.responseVariableName ? `body → ${node.responseVariableName}` : 'REST'}
+                              </span>
+                            </div>
+                          </>
+                        ) : node.kind === 'file' ? (
+                          <>
+                            <div className="flow-node-preview" title={node.path}>
+                              {node.path || '(sem caminho)'}
+                            </div>
+                            <div className="flow-node-meta">
+                              <span>{agent ? agent.name : 'Sem agente'}</span>
+                              <span>
+                                {node.outputVariableName ? `→ ${node.outputVariableName}` : node.action}
+                              </span>
+                            </div>
+                          </>
+                        ) : node.kind === 'if' ? (
+                          (() => {
+                            const rules = getIfConditions(node);
+                            const first = rules[0];
+                            const comb = node.combinator ?? 'AND';
+                            return (
+                              <>
+                                <div
+                                  className="flow-node-preview"
+                                  style={{ marginRight: 28 }}
+                                  title={IF_CONDITION_LABELS[first.conditionType]}
+                                >
+                                  {rules.length > 1
+                                    ? `${rules.length} condições (${comb})`
+                                    : IF_CONDITION_LABELS[first.conditionType]}
+                                </div>
+                                <div className="flow-node-meta" style={{ marginRight: 28 }}>
+                                  <span>{first.leftValue || '(vazio)'}</span>
+                                  <span>
+                                    {rules.length > 1
+                                      ? comb
+                                      : isUnaryCondition(first.conditionType)
+                                        ? ''
+                                        : first.rightValue}
+                                  </span>
+                                </div>
+                              </>
+                            );
+                          })()
+                        ) : (
+                          <>
+                            <div className="flow-node-preview" title={node.script}>
+                              {node.script.split('\n')[0] || '(sem comando)'}
+                            </div>
+                            <div className="flow-node-meta">
+                              <span>{agent ? agent.name : 'Sem agente'}</span>
+                              <span>
+                                {node.outputVariableName ? `→ ${node.outputVariableName}` : `${node.timeoutSeconds}s`}
+                              </span>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div
+                className="flow-zoom-hud"
+                onPointerDown={(e) => e.stopPropagation()}
+                onMouseDown={(e) => e.stopPropagation()}
+              >
+                <button
+                  type="button"
+                  className="flow-zoom-btn"
+                  onClick={() => applyZoom(zoom - 0.15)}
+                  title="Afastar zoom"
+                >
+                  −
+                </button>
+                <button
+                  type="button"
+                  className="flow-zoom-btn"
+                  onClick={() => {
+                    setZoom(1);
+                    setPan({ x: 0, y: 0 });
+                  }}
+                  title="Centralizar e resetar zoom para 100%"
+                >
+                  {Math.round(zoom * 100)}%
+                </button>
+                <button
+                  type="button"
+                  className="flow-zoom-btn"
+                  onClick={() => applyZoom(zoom + 0.15)}
+                  title="Ampliar zoom"
+                >
+                  +
+                </button>
+              </div>
+            </div>
+
+            {/* Inspector Lateral Direito (Abas: Nó | Variáveis) */}
+            <aside className="flow-inspector">
+              <div className="flow-inspector-tabs">
+                <button
+                  type="button"
+                  className={`flow-inspector-tab ${inspectorTab === 'node' ? 'active' : ''}`}
+                  onClick={() => setInspectorTab('node')}
+                >
+                  Propriedades
+                </button>
+                <button
+                  type="button"
+                  className={`flow-inspector-tab ${inspectorTab === 'variables' ? 'active' : ''}`}
+                  onClick={() => setInspectorTab('variables')}
+                >
+                  <Sliders size={13} />
+                  Variáveis ({variables.length})
+                </button>
+              </div>
+
+              {inspectorTab === 'variables' ? (
+                <>
+                  <button
+                    type="button"
+                    className="sei-btn sei-btn-primary sei-btn-sm"
+                    style={{ width: '100%' }}
+                    onClick={openAddVariableForm}
+                    disabled={running || addingVariable}
+                  >
+                    <Plus size={14} />
+                    Adicionar Variável
+                  </button>
+
+                  {addingVariable && (
+                    <div className="flow-var-new-box">
+                      <div style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--navy)', textTransform: 'uppercase' }}>
+                        Nova Variável
+                      </div>
+
+                      <div className="sei-field">
+                        <label htmlFor="new-var-name">Nome</label>
+                        <input
+                          id="new-var-name"
+                          className="sei-input"
+                          style={{ fontFamily: 'monospace', fontSize: 12 }}
+                          value={newVarName}
+                          onChange={(e) =>
+                            setNewVarName(e.target.value.replace(/[^A-Za-z0-9_]/g, ''))
+                          }
+                          placeholder="EXEMPLO_VAR"
+                        />
+                      </div>
+
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                        <div className="sei-field">
+                          <label htmlFor="new-var-scope">Escopo</label>
+                          <select
+                            id="new-var-scope"
+                            className="sei-select"
+                            style={{ fontSize: 12, padding: '6px 8px' }}
+                            value={newVarScope}
+                            onChange={(e) => setNewVarScope(e.target.value as VariableScope)}
+                          >
+                            <option value="internal">Interna</option>
+                            <option value="input">Input</option>
+                            <option value="output">Output</option>
+                          </select>
+                        </div>
+                        <div className="sei-field">
+                          <label htmlFor="new-var-type">Tipo</label>
+                          <select
+                            id="new-var-type"
+                            className="sei-select"
+                            style={{ fontSize: 12, padding: '6px 8px' }}
+                            value={newVarType}
+                            onChange={(e) => setNewVarType(e.target.value as VariableValueType)}
+                          >
+                            <option value="string">string</option>
+                            <option value="int">int</option>
+                            <option value="list">list</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="sei-field">
+                        <label htmlFor="new-var-default">Valor Padrão (Opcional)</label>
+                        <input
+                          id="new-var-default"
+                          className="sei-input"
+                          style={{ fontSize: 12 }}
+                          type={newVarType === 'int' ? 'number' : 'text'}
+                          value={newVarDefault}
+                          onChange={(e) => setNewVarDefault(e.target.value)}
+                          placeholder={
+                            newVarType === 'int'
+                              ? 'Ex.: 10'
+                              : newVarType === 'list'
+                                ? 'Ex.: ["a","b"]'
+                                : 'Ex.: homolog'
+                          }
+                        />
+                      </div>
+
+                      <div className="sei-field">
+                        <label htmlFor="new-var-desc">Descrição (Opcional)</label>
+                        <input
+                          id="new-var-desc"
+                          className="sei-input"
+                          style={{ fontSize: 11.5 }}
+                          value={newVarDesc}
+                          onChange={(e) => setNewVarDesc(e.target.value)}
+                          placeholder="Para que serve esta variável"
+                        />
+                      </div>
+
+                      <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+                        <button
+                          type="button"
+                          className="sei-btn sei-btn-secondary sei-btn-sm"
+                          onClick={() => setAddingVariable(false)}
+                        >
+                          Cancelar
+                        </button>
+                        <button
+                          type="button"
+                          className="sei-btn sei-btn-primary sei-btn-sm"
+                          onClick={confirmAddVariable}
+                        >
+                          Salvar Variável
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {variables.length === 0 ? (
+                    <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+                      Nenhuma variável cadastrada. Clique em <strong>Adicionar Variável</strong> para
+                      criar variáveis <strong>Internas</strong>, de <strong>Input</strong> ou de{' '}
+                      <strong>Output</strong>.
+                    </div>
+                  ) : (
+                    <div className="flow-var-group">
+                      {variables.map((v) => {
+                        const isOpen = Boolean(expandedVarIds[v.id]);
+                        const scopeClass =
+                          v.scope === 'internal'
+                            ? 'flow-var-badge--internal'
+                            : v.scope === 'input'
+                              ? 'flow-var-badge--input'
+                              : 'flow-var-badge--output';
+                        const scopeShort =
+                          v.scope === 'internal' ? 'INT' : v.scope === 'input' ? 'IN' : 'OUT';
+
+                        return (
+                          <div key={v.id} className="flow-var-card">
+                            <div
+                              className="flow-var-card-header"
+                              onClick={() => toggleVariableExpanded(v.id)}
+                              title="Clique para expandir ou recolher"
+                            >
+                              <div className="flow-var-card-title">
+                                {isOpen ? (
+                                  <ChevronDown size={14} color="#64748b" style={{ flexShrink: 0 }} />
+                                ) : (
+                                  <ChevronRight size={14} color="#64748b" style={{ flexShrink: 0 }} />
+                                )}
+                                <span className="flow-var-name">{v.name || '(sem nome)'}</span>
+                              </div>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                                <span className={`flow-var-badge ${scopeClass}`}>{scopeShort}</span>
+                                <span style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--muted)' }}>
+                                  {v.valueType}
+                                </span>
+                                <button
+                                  type="button"
+                                  className="sei-btn sei-btn-danger sei-btn-sm"
+                                  style={{ padding: '2px 5px' }}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    removeVariable(v.id);
+                                  }}
+                                  disabled={running}
+                                  title="Remover variável"
+                                >
+                                  <X size={11} />
+                                </button>
+                              </div>
+                            </div>
+
+                            {isOpen && (
+                              <div className="flow-var-card-body">
+                                <div className="sei-field">
+                                  <label>Nome</label>
+                                  <input
+                                    className="sei-input"
+                                    style={{ fontFamily: 'monospace', fontSize: 12 }}
+                                    value={v.name}
+                                    onChange={(e) =>
+                                      updateVariable(v.id, {
+                                        name: e.target.value.replace(/[^A-Za-z0-9_]/g, ''),
+                                      })
+                                    }
+                                    disabled={running}
+                                  />
+                                </div>
+
+                                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                                  <div className="sei-field">
+                                    <label>Escopo</label>
+                                    <select
+                                      className="sei-select"
+                                      style={{ fontSize: 12, padding: '6px 8px' }}
+                                      value={v.scope}
+                                      onChange={(e) =>
+                                        updateVariable(v.id, { scope: e.target.value as VariableScope })
+                                      }
+                                      disabled={running}
+                                    >
+                                      <option value="internal">Interna</option>
+                                      <option value="input">Input</option>
+                                      <option value="output">Output</option>
+                                    </select>
+                                  </div>
+                                  <div className="sei-field">
+                                    <label>Tipo</label>
+                                    <select
+                                      className="sei-select"
+                                      style={{ fontSize: 12, padding: '6px 8px' }}
+                                      value={v.valueType}
+                                      onChange={(e) =>
+                                        updateVariable(v.id, {
+                                          valueType: e.target.value as VariableValueType,
+                                        })
+                                      }
+                                      disabled={running}
+                                    >
+                                      <option value="string">string</option>
+                                      <option value="int">int</option>
+                                      <option value="list">list</option>
+                                    </select>
+                                  </div>
+                                </div>
+
+                                <div className="sei-field">
+                                  <label>Valor Padrão</label>
+                                  <input
+                                    className="sei-input"
+                                    style={{ fontSize: 12 }}
+                                    type={v.valueType === 'int' ? 'number' : 'text'}
+                                    value={v.defaultValue}
+                                    onChange={(e) =>
+                                      updateVariable(v.id, { defaultValue: e.target.value })
+                                    }
+                                    placeholder={
+                                      v.valueType === 'int'
+                                        ? 'Ex.: 10'
+                                        : v.valueType === 'list'
+                                          ? 'Ex.: ["a","b"]'
+                                          : 'Opcional'
+                                    }
+                                    disabled={running}
+                                  />
+                                </div>
+
+                                <div className="sei-field">
+                                  <label>Descrição</label>
+                                  <input
+                                    className="sei-input"
+                                    style={{ fontSize: 11.5 }}
+                                    value={v.description}
+                                    onChange={(e) =>
+                                      updateVariable(v.id, { description: e.target.value })
+                                    }
+                                    placeholder="Descrição (opcional)"
+                                    disabled={running}
+                                  />
+                                </div>
+
+                                {capturedOutputs[v.name] !== undefined && (
+                                  <div className="flow-var-captured">
+                                    Valor: {v.name}={capturedOutputs[v.name]}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div className="sei-card-header" style={{ marginBottom: 0 }}>
+                    <h2 className="sei-card-title">
+                      {selectedNode
+                        ? selectedNode.kind === 'log'
+                          ? 'Nó: Log'
+                          : selectedNode.kind === 'http'
+                            ? 'Nó: Chamar API'
+                            : selectedNode.kind === 'file'
+                              ? 'Nó: Arquivo'
+                              : selectedNode.kind === 'if'
+                                ? 'Nó: IF (Condição)'
+                                : 'Nó: Executar Script'
+                        : 'Nenhum nó selecionado'}
+                    </h2>
+                  </div>
+
+                  {!selectedNode ? (
+                    <div className="sei-alert sei-alert-info" style={{ fontSize: 12.5 }}>
+                      Clique em um nó no canvas para editar seus parâmetros. Para ligar dois nós, arraste a
+                      bolinha direita de um nó até o outro.
+                    </div>
+                  ) : (
+                    <>
+                      <div className="sei-field">
+                        <label htmlFor="node-label">Título do Nó</label>
+                        <input
+                          id="node-label"
+                          className="sei-input"
+                          type="text"
+                          value={selectedNode.label}
+                          onChange={(e) => updateNode(selectedNode.id, { label: e.target.value })}
+                        />
+                      </div>
+
+                      {selectedNode.kind === 'log' ? (
+                        <>
+                          <div className="sei-field">
+                            <label htmlFor="node-log-agent">API Agente (Opcional)</label>
+                            <select
+                              id="node-log-agent"
+                              className="sei-select"
+                              value={selectedNode.selectedAgentId ?? ''}
+                              onChange={(e) =>
+                                updateNode(selectedNode.id, { selectedAgentId: e.target.value })
+                              }
+                            >
+                              <option value="">Automático (mesmo agente do fluxo)</option>
+                              {agents.map((agent) => (
+                                <option key={agent.id} value={agent.id}>
+                                  {agent.name} ({agent.url}
+                                  {agent.port ? `:${agent.port}` : ''})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="sei-field">
+                            <label htmlFor="node-log-path">Caminho do Log (Linux ou Windows)</label>
+                            <input
+                              id="node-log-path"
+                              className="sei-input"
+                              type="text"
+                              value={selectedNode.logPath}
+                              onChange={(e) => updateNode(selectedNode.id, { logPath: e.target.value })}
+                              placeholder="/tmp/app.log ou C:\temp\app.log"
+                            />
+                          </div>
+
+                          <div className="sei-field">
+                            <label htmlFor="node-log-mode">Modo de Escrita</label>
+                            <select
+                              id="node-log-mode"
+                              className="sei-select"
+                              value={selectedNode.logMode}
+                              onChange={(e) =>
+                                updateNode(selectedNode.id, { logMode: e.target.value as LogMode })
+                              }
+                            >
+                              <option value="append">Acrescentar ao final (&gt;&gt;)</option>
+                              <option value="overwrite">Sobrescrever arquivo (&gt;)</option>
+                            </select>
+                          </div>
+
+                          <div className="sei-field">
+                            <label htmlFor="node-log-message">Conteúdo a Escrever no Log</label>
+                            <textarea
+                              id="node-log-message"
+                              className="sei-textarea"
+                              style={{
+                                minHeight: 96,
+                                fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+                                fontSize: 12,
+                              }}
+                              value={selectedNode.message ?? ''}
+                              onChange={(e) => updateNode(selectedNode.id, { message: e.target.value })}
+                              placeholder="Ex.: Resultado: {{VAR_1}}&#10;Use {{NOME_VARIAVEL}} para inserir variáveis do fluxo"
+                            />
+                            {variables.filter((v) => v.name.trim()).length > 0 && (
+                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 4 }}>
+                                {variables
+                                  .filter((v) => v.name.trim())
+                                  .map((v) => (
+                                    <button
+                                      key={v.id}
+                                      type="button"
+                                      className="sei-btn sei-btn-secondary sei-btn-sm"
+                                      style={{
+                                        padding: '2px 6px',
+                                        fontSize: 11,
+                                        fontFamily: 'monospace',
+                                      }}
+                                      onClick={() =>
+                                        updateNode(selectedNode.id, {
+                                          message: `${selectedNode.message ?? ''}{{${v.name.trim()}}}`,
+                                        })
+                                      }
+                                      title="Clique para inserir no texto do log"
+                                    >
+                                      + {`{{${v.name.trim()}}}`}
+                                    </button>
+                                  ))}
+                              </div>
+                            )}
+                          </div>
+                        </>
+                      ) : selectedNode.kind === 'http' ? (
+                        <>
+                          <div style={{ display: 'grid', gridTemplateColumns: '105px 1fr', gap: 8 }}>
+                            <div className="sei-field">
+                              <label htmlFor="node-http-method">Método</label>
+                              <select
+                                id="node-http-method"
+                                className="sei-select"
+                                value={selectedNode.method}
+                                onChange={(e) =>
+                                  updateNode(selectedNode.id, { method: e.target.value as HttpMethod })
+                                }
+                              >
+                                <option value="GET">GET</option>
+                                <option value="POST">POST</option>
+                                <option value="PUT">PUT</option>
+                                <option value="PATCH">PATCH</option>
+                                <option value="DELETE">DELETE</option>
+                              </select>
+                            </div>
+                            <div className="sei-field">
+                              <label htmlFor="node-http-timeout">Timeout (s)</label>
+                              <input
+                                id="node-http-timeout"
+                                className="sei-input"
+                                type="number"
+                                min={1}
+                                max={120}
+                                value={selectedNode.timeoutSeconds}
+                                onChange={(e) =>
+                                  updateNode(selectedNode.id, {
+                                    timeoutSeconds: Number(e.target.value) || 30,
+                                  })
+                                }
+                              />
+                            </div>
+                          </div>
+
+                          <div className="sei-field">
+                            <label htmlFor="node-http-url">URL da API</label>
+                            <input
+                              id="node-http-url"
+                              className="sei-input"
+                              type="text"
+                              value={selectedNode.url}
+                              onChange={(e) => updateNode(selectedNode.id, { url: e.target.value })}
+                              placeholder="https://api.exemplo.com/v1/recurso"
+                            />
+                          </div>
+
+                          <div className="sei-field">
+                            <label htmlFor="node-http-headers">Headers (JSON opcional)</label>
+                            <textarea
+                              id="node-http-headers"
+                              className="sei-textarea"
+                              style={{
+                                minHeight: 62,
+                                fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+                                fontSize: 11.5,
+                              }}
+                              value={selectedNode.headersJson}
+                              onChange={(e) =>
+                                updateNode(selectedNode.id, { headersJson: e.target.value })
+                              }
+                              placeholder='{"Authorization": "Bearer {{TOKEN}}"}'
+                            />
+                          </div>
+
+                          {selectedNode.method !== 'GET' && (
+                            <div className="sei-field">
+                              <label htmlFor="node-http-body">Body (JSON / Texto)</label>
+                              <textarea
+                                id="node-http-body"
+                                className="sei-textarea"
+                                style={{
+                                  minHeight: 80,
+                                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+                                  fontSize: 11.5,
+                                }}
+                                value={selectedNode.body}
+                                onChange={(e) => updateNode(selectedNode.id, { body: e.target.value })}
+                                placeholder='{"chave": "{{VALOR}}"}'
+                              />
+                            </div>
+                          )}
+
+                          <div className="sei-field">
+                            <label htmlFor="node-http-response-var">Salvar Response na Variável</label>
+                            <select
+                              id="node-http-response-var"
+                              className="sei-select"
+                              value={selectedNode.responseVariableName ?? ''}
+                              onChange={(e) =>
+                                updateNode(selectedNode.id, { responseVariableName: e.target.value })
+                              }
+                            >
+                              <option value="">-- Não salvar response --</option>
+                              {variables.some((v) => v.scope === 'internal' && v.name.trim()) && (
+                                <optgroup label="Variáveis Internas do Fluxo">
+                                  {variables
+                                    .filter((v) => v.scope === 'internal' && v.name.trim())
+                                    .map((v) => (
+                                      <option key={v.id} value={v.name.trim()}>
+                                        {v.name.trim()} (Interna • {v.valueType})
+                                      </option>
+                                    ))}
+                                </optgroup>
+                              )}
+                              {variables.some((v) => v.scope === 'output' && v.name.trim()) && (
+                                <optgroup label="Variáveis de Output">
+                                  {variables
+                                    .filter((v) => v.scope === 'output' && v.name.trim())
+                                    .map((v) => (
+                                      <option key={v.id} value={v.name.trim()}>
+                                        {v.name.trim()} (Output • {v.valueType})
+                                      </option>
+                                    ))}
+                                </optgroup>
+                              )}
+                            </select>
+                          </div>
+
+                          <div className="sei-field">
+                            <label htmlFor="node-http-status-var">
+                              Salvar HTTP Status na Variável (somente int)
+                            </label>
+                            <select
+                              id="node-http-status-var"
+                              className="sei-select"
+                              value={selectedNode.statusVariableName ?? ''}
+                              onChange={(e) =>
+                                updateNode(selectedNode.id, { statusVariableName: e.target.value })
+                              }
+                            >
+                              <option value="">-- Não salvar HTTP status --</option>
+                              {variables.some(
+                                (v) =>
+                                  v.scope === 'internal' &&
+                                  v.valueType === 'int' &&
+                                  v.name.trim()
+                              ) && (
+                                <optgroup label="Variáveis Internas (int)">
+                                  {variables
+                                    .filter(
+                                      (v) =>
+                                        v.scope === 'internal' &&
+                                        v.valueType === 'int' &&
+                                        v.name.trim()
+                                    )
+                                    .map((v) => (
+                                      <option key={v.id} value={v.name.trim()}>
+                                        {v.name.trim()} (Interna • int)
+                                      </option>
+                                    ))}
+                                </optgroup>
+                              )}
+                              {variables.some(
+                                (v) =>
+                                  v.scope === 'output' &&
+                                  v.valueType === 'int' &&
+                                  v.name.trim()
+                              ) && (
+                                <optgroup label="Variáveis de Output (int)">
+                                  {variables
+                                    .filter(
+                                      (v) =>
+                                        v.scope === 'output' &&
+                                        v.valueType === 'int' &&
+                                        v.name.trim()
+                                    )
+                                    .map((v) => (
+                                      <option key={v.id} value={v.name.trim()}>
+                                        {v.name.trim()} (Output • int)
+                                      </option>
+                                    ))}
+                                </optgroup>
+                              )}
+                            </select>
+                            {variables.filter(
+                              (v) =>
+                                (v.scope === 'internal' || v.scope === 'output') &&
+                                v.valueType === 'int'
+                            ).length === 0 && (
+                              <span style={{ fontSize: 11, color: 'var(--muted)' }}>
+                                Crie uma variável <strong>Interna</strong> ou <strong>Output</strong> do
+                                tipo <strong>int</strong> na aba <strong>Variáveis</strong> para salvar o
+                                HTTP Status.
+                              </span>
+                            )}
+                          </div>
+                        </>
+                      ) : selectedNode.kind === 'file' ? (
+                        <>
+                          <div className="sei-field">
+                            <label htmlFor="node-file-agent">API Agente Destino (Linux / Windows)</label>
+                            <select
+                              id="node-file-agent"
+                              className="sei-select"
+                              value={selectedNode.selectedAgentId}
+                              onChange={(e) =>
+                                updateNode(selectedNode.id, { selectedAgentId: e.target.value })
+                              }
+                            >
+                              {agents.length === 0 ? (
+                                <option value="">Nenhuma API Agente ativa cadastrada</option>
+                              ) : (
+                                agents.map((agent) => (
+                                  <option key={agent.id} value={agent.id}>
+                                    {agent.name} ({agent.url}
+                                    {agent.port ? `:${agent.port}` : ''})
+                                  </option>
+                                ))
+                              )}
+                            </select>
+                          </div>
+
+                          <div className="sei-field">
+                            <label htmlFor="node-file-action">Ação no Arquivo / Pasta</label>
+                            <select
+                              id="node-file-action"
+                              className="sei-select"
+                              value={selectedNode.action}
+                              onChange={(e) =>
+                                updateNode(selectedNode.id, {
+                                  action: e.target.value as FileActionType,
+                                })
+                              }
+                            >
+                              {(Object.keys(FILE_ACTION_LABELS) as FileActionType[]).map((act) => (
+                                <option key={act} value={act}>
+                                  {FILE_ACTION_LABELS[act]} ({act})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="sei-field">
+                            <label htmlFor="node-file-path">Caminho (Linux ou Windows)</label>
+                            <input
+                              id="node-file-path"
+                              className="sei-input"
+                              type="text"
+                              value={selectedNode.path}
+                              onChange={(e) => updateNode(selectedNode.id, { path: e.target.value })}
+                              placeholder="/tmp/arquivo.txt ou C:\temp\arquivo.txt"
+                            />
+                          </div>
+
+                          {(selectedNode.action === 'COPY' || selectedNode.action === 'MOVE') && (
+                            <div className="sei-field">
+                              <label htmlFor="node-file-dest">Caminho de Destino</label>
+                              <input
+                                id="node-file-dest"
+                                className="sei-input"
+                                type="text"
+                                value={selectedNode.destinationPath ?? ''}
+                                onChange={(e) =>
+                                  updateNode(selectedNode.id, { destinationPath: e.target.value })
+                                }
+                                placeholder="/tmp/destino.txt ou C:\temp\destino.txt"
+                              />
+                            </div>
+                          )}
+
+                          {(selectedNode.action === 'WRITE' || selectedNode.action === 'APPEND') && (
+                            <div className="sei-field">
+                              <label htmlFor="node-file-content">Conteúdo</label>
+                              <textarea
+                                id="node-file-content"
+                                className="sei-textarea"
+                                style={{
+                                  minHeight: 90,
+                                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+                                  fontSize: 12,
+                                }}
+                                value={selectedNode.content ?? ''}
+                                onChange={(e) =>
+                                  updateNode(selectedNode.id, { content: e.target.value })
+                                }
+                                placeholder="Conteúdo do arquivo (aceita {{VARIAVEL}})"
+                              />
+                              {variables.filter((v) => v.name.trim()).length > 0 && (
+                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 4 }}>
+                                  {variables
+                                    .filter((v) => v.name.trim())
+                                    .map((v) => (
+                                      <button
+                                        key={v.id}
+                                        type="button"
+                                        className="sei-btn sei-btn-secondary sei-btn-sm"
+                                        style={{ padding: '2px 6px', fontSize: 11, fontFamily: 'monospace' }}
+                                        onClick={() =>
+                                          updateNode(selectedNode.id, {
+                                            content: `${selectedNode.content ?? ''}{{${v.name.trim()}}}`,
+                                          })
+                                        }
+                                      >
+                                        + {`{{${v.name.trim()}}}`}
+                                      </button>
+                                    ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          <div className="sei-field">
+                            <label htmlFor="node-file-output-var">Salvar Resultado na Variável</label>
+                            <select
+                              id="node-file-output-var"
+                              className="sei-select"
+                              value={selectedNode.outputVariableName ?? ''}
+                              onChange={(e) =>
+                                updateNode(selectedNode.id, { outputVariableName: e.target.value })
+                              }
+                            >
+                              <option value="">-- Não salvar em variável --</option>
+                              {variables.some((v) => v.scope === 'internal' && v.name.trim()) && (
+                                <optgroup label="Variáveis Internas do Fluxo">
+                                  {variables
+                                    .filter((v) => v.scope === 'internal' && v.name.trim())
+                                    .map((v) => (
+                                      <option key={v.id} value={v.name.trim()}>
+                                        {v.name.trim()} (Interna • {v.valueType})
+                                      </option>
+                                    ))}
+                                </optgroup>
+                              )}
+                              {variables.some((v) => v.scope === 'output' && v.name.trim()) && (
+                                <optgroup label="Variáveis de Output">
+                                  {variables
+                                    .filter((v) => v.scope === 'output' && v.name.trim())
+                                    .map((v) => (
+                                      <option key={v.id} value={v.name.trim()}>
+                                        {v.name.trim()} (Output • {v.valueType})
+                                      </option>
+                                    ))}
+                                </optgroup>
+                              )}
+                            </select>
+                          </div>
+                        </>
+                      ) : selectedNode.kind === 'if' ? (
+                        (() => {
+                          const rules = getIfConditions(selectedNode);
+                          const combinator: IfCombinator = selectedNode.combinator ?? 'AND';
+
+                          const updateRule = (ruleId: string, patch: Partial<IfConditionRule>) => {
+                            const next = rules.map((r) =>
+                              r.id === ruleId ? { ...r, ...patch } : r
+                            );
+                            updateNode(selectedNode.id, { conditions: next, combinator });
+                          };
+
+                          const addRule = () => {
+                            const next: IfConditionRule[] = [
+                              ...rules,
+                              {
+                                id: createId(),
+                                conditionType: 'STRING_EQUALS',
+                                leftValue: '',
+                                rightValue: '',
+                                selectedAgentId: agents[0]?.id ?? '',
+                              },
+                            ];
+                            updateNode(selectedNode.id, { conditions: next, combinator });
+                          };
+
+                          const removeRule = (ruleId: string) => {
+                            if (rules.length <= 1) return;
+                            const next = rules.filter((r) => r.id !== ruleId);
+                            updateNode(selectedNode.id, { conditions: next, combinator });
+                          };
+
+                          return (
+                            <>
+                              <div className="sei-field">
+                                <label htmlFor="node-if-combinator">Operador Lógico (entre condições)</label>
+                                <select
+                                  id="node-if-combinator"
+                                  className="sei-select"
+                                  value={combinator}
+                                  onChange={(e) =>
+                                    updateNode(selectedNode.id, {
+                                      combinator: e.target.value as IfCombinator,
+                                      conditions: rules,
+                                    })
+                                  }
+                                >
+                                  <option value="AND">AND — Todas devem ser verdadeiras</option>
+                                  <option value="OR">OR — Pelo menos uma verdadeira</option>
+                                </select>
+                              </div>
+
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                                {rules.map((rule, idx) => (
+                                  <div
+                                    key={rule.id}
+                                    style={{
+                                      border: '1px solid var(--border)',
+                                      borderRadius: 6,
+                                      padding: 10,
+                                      background: '#f8fafc',
+                                      display: 'flex',
+                                      flexDirection: 'column',
+                                      gap: 8,
+                                    }}
+                                  >
+                                    <div
+                                      style={{
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        justifyContent: 'space-between',
+                                      }}
+                                    >
+                                      <span
+                                        style={{
+                                          fontSize: 11,
+                                          fontWeight: 700,
+                                          color: 'var(--navy)',
+                                          textTransform: 'uppercase',
+                                        }}
+                                      >
+                                        {idx > 0 ? `${combinator} • ` : ''}Condição {idx + 1}
+                                      </span>
+                                      {rules.length > 1 && (
+                                        <button
+                                          type="button"
+                                          className="sei-btn sei-btn-danger sei-btn-sm"
+                                          style={{ padding: '2px 5px' }}
+                                          onClick={() => removeRule(rule.id)}
+                                          title="Remover condição"
+                                        >
+                                          <X size={11} />
+                                        </button>
+                                      )}
+                                    </div>
+
+                                    <div className="sei-field">
+                                      <label>Tipo de Condição</label>
+                                      <select
+                                        className="sei-select"
+                                        style={{ fontSize: 12 }}
+                                        value={rule.conditionType}
+                                        onChange={(e) =>
+                                          updateRule(rule.id, {
+                                            conditionType: e.target.value as IfConditionType,
+                                          })
+                                        }
+                                      >
+                                        <optgroup label="Gerais / Texto (String)">
+                                          <option value="STRING_EQUALS">Texto igual a (==)</option>
+                                          <option value="STRING_NOT_EQUALS">Texto diferente de (!=)</option>
+                                          <option value="STRING_CONTAINS">Texto contém</option>
+                                          <option value="STRING_NOT_CONTAINS">Texto não contém</option>
+                                          <option value="STRING_STARTS_WITH">Começa com</option>
+                                          <option value="STRING_ENDS_WITH">Termina com</option>
+                                          <option value="IS_EMPTY">Está vazio</option>
+                                          <option value="IS_NOT_EMPTY">Não está vazio</option>
+                                        </optgroup>
+                                        <optgroup label="Números (Inteiro)">
+                                          <option value="INT_EQUALS">Número igual a (==)</option>
+                                          <option value="INT_NOT_EQUALS">Número diferente de (!=)</option>
+                                          <option value="INT_GREATER_THAN">Maior que (&gt;)</option>
+                                          <option value="INT_GREATER_OR_EQUAL">Maior ou igual (&gt;=)</option>
+                                          <option value="INT_LESS_THAN">Menor que (&lt;)</option>
+                                          <option value="INT_LESS_OR_EQUAL">Menor ou igual (&lt;=)</option>
+                                        </optgroup>
+                                        <optgroup label="Listas (Tamanho)">
+                                          <option value="LIST_LEN_EQUALS">Tamanho da lista igual a (==)</option>
+                                          <option value="LIST_LEN_GREATER_THAN">Tamanho da lista maior que (&gt;)</option>
+                                          <option value="LIST_LEN_LESS_THAN">Tamanho da lista menor que (&lt;)</option>
+                                          <option value="LIST_IS_EMPTY">Lista está vazia</option>
+                                          <option value="LIST_IS_NOT_EMPTY">Lista não está vazia</option>
+                                        </optgroup>
+                                        <optgroup label="Ações de Arquivos (Linux / Windows)">
+                                          <option value="FILE_EXISTS">Arquivo / Pasta existe</option>
+                                          <option value="FILE_NOT_EXISTS">Arquivo / Pasta NÃO existe</option>
+                                        </optgroup>
+                                      </select>
+                                    </div>
+
+                                    {isFileCondition(rule.conditionType) && (
+                                      <div className="sei-field">
+                                        <label>API Agente (Linux / Windows)</label>
+                                        <select
+                                          className="sei-select"
+                                          style={{ fontSize: 12 }}
+                                          value={rule.selectedAgentId ?? ''}
+                                          onChange={(e) =>
+                                            updateRule(rule.id, { selectedAgentId: e.target.value })
+                                          }
+                                        >
+                                          <option value="">Automático (mesmo agente do fluxo)</option>
+                                          {agents.map((agent) => (
+                                            <option key={agent.id} value={agent.id}>
+                                              {agent.name} ({agent.url}
+                                              {agent.port ? `:${agent.port}` : ''})
+                                            </option>
+                                          ))}
+                                        </select>
+                                      </div>
+                                    )}
+
+                                    <div className="sei-field">
+                                      <label>
+                                        {isFileCondition(rule.conditionType)
+                                          ? 'Caminho do Arquivo / Pasta'
+                                          : 'Valor A (ou {{VARIAVEL}})'}
+                                      </label>
+                                      <input
+                                        className="sei-input"
+                                        style={{ fontFamily: 'monospace', fontSize: 12 }}
+                                        value={rule.leftValue}
+                                        onChange={(e) =>
+                                          updateRule(rule.id, { leftValue: e.target.value })
+                                        }
+                                        placeholder={
+                                          isFileCondition(rule.conditionType)
+                                            ? '/tmp/ok.txt ou C:\\temp\\ok.txt'
+                                            : '{{HTTP_STATUS}} ou {{MINHA_VAR}}'
+                                        }
+                                      />
+                                      {variables.filter((v) => v.name.trim()).length > 0 && (
+                                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 4 }}>
+                                          {variables
+                                            .filter((v) => v.name.trim())
+                                            .map((v) => (
+                                              <button
+                                                key={v.id}
+                                                type="button"
+                                                className="sei-btn sei-btn-secondary sei-btn-sm"
+                                                style={{
+                                                  padding: '2px 5px',
+                                                  fontSize: 10.5,
+                                                  fontFamily: 'monospace',
+                                                }}
+                                                onClick={() =>
+                                                  updateRule(rule.id, {
+                                                    leftValue: `{{${v.name.trim()}}}`,
+                                                  })
+                                                }
+                                              >
+                                                {`{{${v.name.trim()}}}`}
+                                              </button>
+                                            ))}
+                                        </div>
+                                      )}
+                                    </div>
+
+                                    {!isUnaryCondition(rule.conditionType) && (
+                                      <div className="sei-field">
+                                        <label>Valor B (Comparação)</label>
+                                        <input
+                                          className="sei-input"
+                                          style={{ fontFamily: 'monospace', fontSize: 12 }}
+                                          value={rule.rightValue}
+                                          onChange={(e) =>
+                                            updateRule(rule.id, { rightValue: e.target.value })
+                                          }
+                                          placeholder="Ex.: 200 ou texto ou {{OUTRA_VAR}}"
+                                        />
+                                      </div>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+
+                              <button
+                                type="button"
+                                className="sei-btn sei-btn-secondary sei-btn-sm"
+                                style={{ width: '100%' }}
+                                onClick={addRule}
+                                disabled={running}
+                              >
+                                <Plus size={14} />
+                                Adicionar Condição
+                              </button>
+                            </>
+                          );
+                        })()
+                      ) : (
+                        <>
+                          <div className="sei-field">
+                            <label htmlFor="node-agent-select">API Agente Destino (Linux / Windows)</label>
+                            <select
+                              id="node-agent-select"
+                              className="sei-select"
+                              value={selectedNode.selectedAgentId}
+                              onChange={(e) =>
+                                updateNode(selectedNode.id, { selectedAgentId: e.target.value })
+                              }
+                            >
+                              {agents.length === 0 ? (
+                                <option value="">Nenhuma API Agente ativa cadastrada</option>
+                              ) : (
+                                agents.map((agent) => (
+                                  <option key={agent.id} value={agent.id}>
+                                    {agent.name} ({agent.url}
+                                    {agent.port ? `:${agent.port}` : ''})
+                                  </option>
+                                ))
+                              )}
+                            </select>
+                          </div>
+
+                          <div className="sei-field">
+                            <label htmlFor="node-script-shell">Shell / Sistema Operacional</label>
+                            <select
+                              id="node-script-shell"
+                              className="sei-select"
+                              value={selectedNode.shell ?? 'auto'}
+                              onChange={(e) =>
+                                updateNode(selectedNode.id, { shell: e.target.value as ScriptShell })
+                              }
+                            >
+                              <option value="auto">Automático (Bash no Linux / PowerShell no Windows)</option>
+                              <option value="bash">Linux — Bash (/bin/bash)</option>
+                              <option value="powershell">Windows — PowerShell (powershell.exe)</option>
+                              <option value="cmd">Windows — Prompt de Comando (cmd.exe)</option>
+                            </select>
+                          </div>
+
+                          <div className="sei-field">
+                            <label htmlFor="node-script-code">Script (Bash / PowerShell / CMD)</label>
+                            <textarea
+                              id="node-script-code"
+                              className="sei-textarea"
+                              style={{
+                                minHeight: 130,
+                                fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+                                fontSize: 12.5,
+                              }}
+                              value={selectedNode.script}
+                              onChange={(e) => updateNode(selectedNode.id, { script: e.target.value })}
+                              placeholder="Ex.: echo $MINHA_VAR && echo RUN_QA_OUTPUT_RESULT=ok"
+                            />
+                          </div>
+
+                          <div className="sei-form-grid">
+                            <div className="sei-field">
+                              <label htmlFor="node-workdir">Diretório</label>
+                              <input
+                                id="node-workdir"
+                                className="sei-input"
+                                type="text"
+                                value={selectedNode.workingDirectory}
+                                onChange={(e) =>
+                                  updateNode(selectedNode.id, { workingDirectory: e.target.value })
+                                }
+                                placeholder="/tmp"
+                              />
+                            </div>
+                            <div className="sei-field">
+                              <label htmlFor="node-timeout">Timeout (s)</label>
+                              <input
+                                id="node-timeout"
+                                className="sei-input"
+                                type="number"
+                                min={1}
+                                max={1800}
+                                value={selectedNode.timeoutSeconds}
+                                onChange={(e) =>
+                                  updateNode(selectedNode.id, {
+                                    timeoutSeconds: Number(e.target.value) || 60,
+                                  })
+                                }
+                              />
+                            </div>
+                          </div>
+
+                          <div className="sei-field">
+                            <label htmlFor="node-output-var">Salvar Saída na Variável</label>
+                            <select
+                              id="node-output-var"
+                              className="sei-select"
+                              value={selectedNode.outputVariableName ?? ''}
+                              onChange={(e) =>
+                                updateNode(selectedNode.id, { outputVariableName: e.target.value })
+                              }
+                            >
+                              <option value="">-- Não salvar em variável --</option>
+                              {variables.some((v) => v.scope === 'internal' && v.name.trim()) && (
+                                <optgroup label="Variáveis Internas do Fluxo">
+                                  {variables
+                                    .filter((v) => v.scope === 'internal' && v.name.trim())
+                                    .map((v) => (
+                                      <option key={v.id} value={v.name.trim()}>
+                                        {v.name.trim()} (Interna • {v.valueType})
+                                        {v.description ? ` — ${v.description}` : ''}
+                                      </option>
+                                    ))}
+                                </optgroup>
+                              )}
+                              {variables.some((v) => v.scope === 'output' && v.name.trim()) && (
+                                <optgroup label="Variáveis de Output (Saída do Fluxo)">
+                                  {variables
+                                    .filter((v) => v.scope === 'output' && v.name.trim())
+                                    .map((v) => (
+                                      <option key={v.id} value={v.name.trim()}>
+                                        {v.name.trim()} (Output • {v.valueType})
+                                        {v.description ? ` — ${v.description}` : ''}
+                                      </option>
+                                    ))}
+                                </optgroup>
+                              )}
+                            </select>
+                            {variables.filter((v) => v.scope === 'internal' || v.scope === 'output').length === 0 && (
+                              <span style={{ fontSize: 11, color: 'var(--muted)' }}>
+                                Crie uma variável <strong>Interna</strong> ou de <strong>Output</strong> na aba{' '}
+                                <strong>Variáveis</strong> para apontar a saída aqui.
+                              </span>
+                            )}
+                          </div>
+                        </>
+                      )}
+                    </>
+                  )}
+                </>
+              )}
+            </aside>
+          </div>
+
+          {/* Drawer Inferior: Console do Terminal */}
+          <div className="flow-console-drawer">
+            <div
+              className="flow-console-header"
+              onClick={() => setConsoleExpanded((prev) => !prev)}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <Terminal size={14} />
+                <span>Console de Saída (Terminal Linux)</span>
+                {lastExecution && (
+                  <span style={{ opacity: 0.85, fontWeight: 500 }}>
+                    • Status: <strong>{lastExecution.status}</strong>
+                    {lastExecution.exitCode !== null ? ` • Exit: ${lastExecution.exitCode}` : ''}
+                    {lastExecution.durationMs !== null ? ` • ${lastExecution.durationMs}ms` : ''}
+                  </span>
+                )}
+              </div>
+              {consoleExpanded ? <ChevronDown size={16} /> : <ChevronUp size={16} />}
+            </div>
+            {consoleExpanded && (
+              <pre className="flow-terminal">
+                {consoleLog || 'Clique em "Executar Fluxo" para acompanhar a saída do terminal aqui.'}
+              </pre>
+            )}
+          </div>
+        </div>
+      )}
+    </>
+  );
+}

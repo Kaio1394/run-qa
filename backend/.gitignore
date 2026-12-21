@@ -1,0 +1,10 @@
+target/
+logs/
+data/
+.idea/
+*.iml
+.vscode/
+.env
+.env.*
+!.env.example
+.DS_Store

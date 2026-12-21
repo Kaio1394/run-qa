@@ -1,0 +1,26 @@
+# Build & runtime outputs
+target/
+dist/
+logs/
+data/
+*.mv.db
+*.trace.db
+
+# Dependencies & virtualenvs
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# IDE & OS
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Local env files
+.env
+.env.*
+!.env.example
