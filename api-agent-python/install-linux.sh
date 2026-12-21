@@ -150,6 +150,10 @@ mkdir -p "${INSTALL_DIR}"
 rm -rf "${INSTALL_DIR}/app"
 cp -r "${SCRIPT_DIR}/app" "${INSTALL_DIR}/app"
 cp "${SCRIPT_DIR}/requirements.txt" "${INSTALL_DIR}/requirements.txt"
+if [[ -d "${SCRIPT_DIR}/wheels" ]]; then
+  rm -rf "${INSTALL_DIR}/wheels"
+  cp -r "${SCRIPT_DIR}/wheels" "${INSTALL_DIR}/wheels"
+fi
 
 echo "[2/5] Preparando ambiente virtual Python (.venv)..."
 if [[ ! -x "${INSTALL_DIR}/.venv/bin/python" ]]; then
@@ -166,8 +170,13 @@ if [[ ! -x "${INSTALL_DIR}/.venv/bin/python" ]]; then
 fi
 
 echo "[3/5] Instalando dependências Python..."
-"${INSTALL_DIR}/.venv/bin/pip" install --quiet --upgrade pip
-"${INSTALL_DIR}/.venv/bin/pip" install --quiet -r "${INSTALL_DIR}/requirements.txt"
+if [[ -d "${INSTALL_DIR}/wheels" ]]; then
+  echo "Modo offline detectado (usando pasta wheels/ local, sem acesso à internet)..."
+  "${INSTALL_DIR}/.venv/bin/pip" install --no-index --find-links="${INSTALL_DIR}/wheels" -r "${INSTALL_DIR}/requirements.txt"
+else
+  "${INSTALL_DIR}/.venv/bin/pip" install --quiet --upgrade pip
+  "${INSTALL_DIR}/.venv/bin/pip" install --quiet -r "${INSTALL_DIR}/requirements.txt"
+fi
 
 echo "[4/5] Gravando configurações e serviço systemd (${SERVICE_NAME})..."
 umask 077
