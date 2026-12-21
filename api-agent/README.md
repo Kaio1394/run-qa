@@ -12,6 +12,24 @@ Agente REST stateless (sem banco de dados) em Java 17 + Spring Boot 3.5+ para ex
 - `GET /api/v1/scripts` — Lista execuções recentes em memória
 - `POST /api/v1/scripts/{executionId}/cancel` — Cancela uma execução em andamento
 
+## Instalação como serviço em background no Linux (`install-linux.sh`)
+
+Copie `install-linux.sh` + `target/run-qa-agent.jar` para o servidor Linux (Ubuntu, Debian ou Red Hat com OpenJDK 17+, funciona **100% offline** sem precisar de internet) e execute:
+
+```bash
+# Modo interativo (pergunta porta, JWT_SECRET, etc.)
+sudo bash install-linux.sh
+
+# Ou modo não-interativo
+sudo bash install-linux.sh \
+  --port 9042 \
+  --jwt-secret "33f4dec8-d2a4-4362-8a7a-88a0dd9b8a04" \
+  --non-interactive
+
+# Para remover o serviço
+sudo bash install-linux.sh --uninstall --service-name "run-qa-agent"
+```
+
 ## Build local
 
 ```powershell
