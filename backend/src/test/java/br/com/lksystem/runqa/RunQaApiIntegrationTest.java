@@ -306,5 +306,44 @@ class RunQaApiIntegrationTest {
                                 "id", workflowId
                         ))))
                 .andExpect(status().isNoContent());
+
+        // DB Connection CRUD + live SQL execution (H2 in-memory)
+        MvcResult createdDb = mockMvc.perform(post("/api/v1/db-connections")
+                        .header("Authorization", "Bearer " + adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "name", "H2 Teste QA",
+                                "dbType", "H2",
+                                "jdbcUrl", "jdbc:h2:mem:qa_node_test;DB_CLOSE_DELAY=-1",
+                                "username", "sa",
+                                "password", ""
+                        ))))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.name").value("H2 Teste QA"))
+                .andReturn();
+
+        String dbConnId = objectMapper.readTree(createdDb.getResponse().getContentAsString())
+                .get("id").asText();
+
+        mockMvc.perform(post("/api/v1/db-connections/execute")
+                        .header("Authorization", "Bearer " + commonToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "connectionId", dbConnId,
+                                "query", "SELECT 42 AS TOTAL"
+                        ))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.queryType").value("SELECT"))
+                .andExpect(jsonPath("$.rowCount").value(1))
+                .andExpect(jsonPath("$.rows[0].TOTAL").value(42));
+
+        mockMvc.perform(delete("/api/v1/db-connections")
+                        .header("Authorization", "Bearer " + adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "id", dbConnId
+                        ))))
+                .andExpect(status().isNoContent());
     }
 }

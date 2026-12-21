@@ -1364,3 +1364,8 @@ body,
   background: #f3e8ff;
   color: #7e22ce;
 }
+
+.flow-node-icon--db {
+  background: #e0f2fe;
+  color: #0369a1;
+}

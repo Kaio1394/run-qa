@@ -184,6 +184,25 @@ CREATE TABLE IF NOT EXISTS tb_tibco_templates (
 );
 
 CREATE INDEX IF NOT EXISTS idx_tibco_templates_name ON tb_tibco_templates(name);
+
+CREATE TABLE IF NOT EXISTS tb_db_connections (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    db_type TEXT NOT NULL DEFAULT 'ORACLE',
+    host TEXT,
+    port INTEGER,
+    database_name TEXT,
+    jdbc_url TEXT,
+    username TEXT,
+    password TEXT,
+    description TEXT,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_db_connections_active ON tb_db_connections(active);
 """
 
 
@@ -399,6 +418,25 @@ def row_to_tibco_template(row):
         "name": row["name"],
         "description": row["description"],
         "configJson": row["config_json"],
+        "createdBy": row["created_by"],
+        "createdAt": row["created_at"],
+        "updatedAt": row["updated_at"],
+    }
+
+
+def row_to_db_connection(row):
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "dbType": row["db_type"],
+        "host": row["host"],
+        "port": row["port"],
+        "databaseName": row["database_name"],
+        "jdbcUrl": row["jdbc_url"],
+        "username": row["username"],
+        "hasPassword": bool(row["password"]),
+        "description": row["description"],
+        "active": bool(row["active"]),
         "createdBy": row["created_by"],
         "createdAt": row["created_at"],
         "updatedAt": row["updated_at"],
@@ -1049,6 +1087,115 @@ def handle_delete_tibco_template(body):
     return 204, None
 
 
+def handle_list_db_connections():
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM tb_db_connections ORDER BY LOWER(name) ASC").fetchall()
+    return 200, [row_to_db_connection(r) for r in rows]
+
+
+def handle_create_db_connection(body, user):
+    name = str(body.get("name") or "").strip()
+    if not name or len(name) > 150:
+        raise ApiError(400, "Nome da conexão é obrigatório.")
+    db_type = str(body.get("dbType") or "ORACLE").strip().upper()
+    port = parse_port_opt(body.get("port"))
+    active = 1 if (body.get("active") is None or bool(body.get("active"))) else 0
+
+    with get_conn() as conn:
+        if conn.execute("SELECT id FROM tb_db_connections WHERE name = ?", (name,)).fetchone():
+            raise ApiError(400, "Já existe uma conexão de banco cadastrada com o nome '%s'." % name)
+        cid = str(uuid.uuid4())
+        ts = now_iso()
+        conn.execute(
+            """
+            INSERT INTO tb_db_connections
+                (id, name, db_type, host, port, database_name, jdbc_url, username, password, description, active, created_by, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                cid,
+                name,
+                db_type,
+                norm_opt(body.get("host")),
+                port,
+                norm_opt(body.get("databaseName")),
+                norm_opt(body.get("jdbcUrl")),
+                norm_opt(body.get("username")),
+                body.get("password"),
+                norm_opt(body.get("description")),
+                active,
+                user["username"],
+                ts,
+                ts,
+            ),
+        )
+        row = conn.execute("SELECT * FROM tb_db_connections WHERE id = ?", (cid,)).fetchone()
+    return 201, row_to_db_connection(row)
+
+
+def handle_update_db_connection(body):
+    cid = str(body.get("id") or "").strip()
+    if not cid:
+        raise ApiError(400, "ID da conexão é obrigatório.")
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM tb_db_connections WHERE id = ?", (cid,)).fetchone()
+        if row is None:
+            raise ApiError(404, "Conexão de banco não encontrada.")
+        name = row["name"]
+        if body.get("name") is not None and str(body.get("name")).strip():
+            new_n = str(body.get("name")).strip()
+            if new_n.lower() != name.lower():
+                if conn.execute("SELECT id FROM tb_db_connections WHERE name = ?", (new_n,)).fetchone():
+                    raise ApiError(400, "Já existe uma conexão de banco cadastrada com o nome '%s'." % new_n)
+            name = new_n
+        db_type = str(body.get("dbType")).strip().upper() if (body.get("dbType") and str(body.get("dbType")).strip()) else row["db_type"]
+        host = norm_opt(body.get("host")) if "host" in body else row["host"]
+        port = parse_port_opt(body.get("port")) if "port" in body else row["port"]
+        db_name = norm_opt(body.get("databaseName")) if "databaseName" in body else row["database_name"]
+        jdbc_url = norm_opt(body.get("jdbcUrl")) if "jdbcUrl" in body else row["jdbc_url"]
+        username = norm_opt(body.get("username")) if "username" in body else row["username"]
+        password = body.get("password") if (body.get("password") is not None and str(body.get("password")) != "") else row["password"]
+        desc = norm_opt(body.get("description")) if "description" in body else row["description"]
+        active = int(bool(body.get("active"))) if body.get("active") is not None else row["active"]
+        ts = now_iso()
+
+        conn.execute(
+            """
+            UPDATE tb_db_connections
+               SET name = ?, db_type = ?, host = ?, port = ?, database_name = ?, jdbc_url = ?,
+                   username = ?, password = ?, description = ?, active = ?, updated_at = ?
+             WHERE id = ?
+            """,
+            (name, db_type, host, port, db_name, jdbc_url, username, password, desc, active, ts, cid),
+        )
+        updated = conn.execute("SELECT * FROM tb_db_connections WHERE id = ?", (cid,)).fetchone()
+    return 200, row_to_db_connection(updated)
+
+
+def handle_delete_db_connection(body):
+    cid = str(body.get("id") or "").strip()
+    if not cid:
+        raise ApiError(400, "ID da conexão é obrigatório.")
+    with get_conn() as conn:
+        if not conn.execute("SELECT id FROM tb_db_connections WHERE id = ?", (cid,)).fetchone():
+            raise ApiError(404, "Conexão de banco não encontrada.")
+        conn.execute("DELETE FROM tb_db_connections WHERE id = ?", (cid,))
+    return 204, None
+
+
+def handle_test_db_connection(_body):
+    return 200, {
+        "reachable": False,
+        "resolvedJdbcUrl": "",
+        "durationMs": 0,
+        "message": "Teste/execução Oracle/JDBC disponível nativamente no Backend Java (run-qa-api).",
+    }
+
+
+def handle_execute_db_query(_body):
+    raise ApiError(400, "Execução de queries Oracle/JDBC está disponível nativamente no Backend Java (run-qa-api).")
+
+
 # ---------------------------------------------------------------------------
 # HTTP Server (Python 3.6+ ThreadingMixIn + HTTPServer)
 # ---------------------------------------------------------------------------
@@ -1241,6 +1388,34 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
                     code, res = handle_update_workflow(self._read_json_body())
                 elif method == "DELETE":
                     code, res = handle_delete_workflow(self._read_json_body())
+                else:
+                    raise ApiError(405, "Método não permitido.")
+                self._send_json(code, res)
+                return
+
+            # DB Connections
+            if method == "POST" and path == "/api/v1/db-connections/test":
+                self._authenticate()
+                code, res = handle_test_db_connection(self._read_json_body())
+                self._send_json(code, res)
+                return
+
+            if method == "POST" and path == "/api/v1/db-connections/execute":
+                self._authenticate()
+                code, res = handle_execute_db_query(self._read_json_body())
+                self._send_json(code, res)
+                return
+
+            if path == "/api/v1/db-connections":
+                user = self._authenticate()
+                if method == "GET":
+                    code, res = handle_list_db_connections()
+                elif method == "POST":
+                    code, res = handle_create_db_connection(self._read_json_body(), user)
+                elif method == "PUT":
+                    code, res = handle_update_db_connection(self._read_json_body())
+                elif method == "DELETE":
+                    code, res = handle_delete_db_connection(self._read_json_body())
                 else:
                     raise ApiError(405, "Método não permitido.")
                 self._send_json(code, res)

@@ -7,6 +7,7 @@ import {
   ChevronRight,
   ChevronUp,
   Clock,
+  Database,
   Download,
   Edit2,
   FileText,
@@ -34,15 +35,18 @@ import {
   AgentScriptStatusDto,
   cancelAgentScript,
   createWorkflow,
+  DbConnectionDto,
   deleteWorkflow,
   executeAgentFileAction,
   executeAgentScript,
   executeAgentTibcoSend,
+  executeDbQuery,
   executeWorkflowHttpRequest,
   FileActionType,
   finishWorkflowExecution,
   getAgentApis,
   getAgentScriptStatus,
+  getDbConnections,
   getTibcoTemplates,
   getWorkflows,
   resolveAgentBaseUrl,
@@ -53,7 +57,7 @@ import {
   WorkflowExecutionStatus,
 } from '../api/client';
 
-type NodeKind = 'log' | 'script' | 'http' | 'file' | 'if' | 'tibco';
+type NodeKind = 'log' | 'script' | 'http' | 'file' | 'if' | 'tibco' | 'db';
 type LogMode = 'append' | 'overwrite';
 type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 type ScriptShell = 'auto' | 'bash' | 'powershell' | 'cmd';
@@ -167,7 +171,17 @@ interface TibcoNodeData extends BaseNodeData {
   outputVariableName?: string;
 }
 
-type FlowNodeData = LogNodeData | ScriptNodeData | HttpNodeData | FileNodeData | IfNodeData | TibcoNodeData;
+interface DbNodeData extends BaseNodeData {
+  kind: 'db';
+  connectionId: string;
+  query: string;
+  timeoutSeconds: number;
+  maxRows: number;
+  outputVariableName?: string;
+  rowCountVariableName?: string;
+}
+
+type FlowNodeData = LogNodeData | ScriptNodeData | HttpNodeData | FileNodeData | IfNodeData | TibcoNodeData | DbNodeData;
 
 interface FlowEdge {
   id: string;
@@ -486,6 +500,7 @@ export function FlowSection() {
   // Agents & execution state
   const [agents, setAgents] = useState<AgentApiDto[]>([]);
   const [tibcoTemplates, setTibcoTemplates] = useState<TibcoTemplateDto[]>([]);
+  const [dbConnections, setDbConnections] = useState<DbConnectionDto[]>([]);
   const [savingWorkflow, setSavingWorkflow] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
   const [editorError, setEditorError] = useState<string | null>(null);
@@ -530,10 +545,20 @@ export function FlowSection() {
     }
   };
 
+  const loadDbConnections = async () => {
+    try {
+      const list = await getDbConnections();
+      setDbConnections(list.filter((c) => c.active));
+    } catch {
+      // handled when executing
+    }
+  };
+
   useEffect(() => {
     loadWorkflows();
     loadAgents();
     loadTibcoTemplates();
+    loadDbConnections();
   }, []);
 
   const openNewWorkflowEditor = () => {
@@ -773,6 +798,20 @@ export function FlowSection() {
                 overwrite: true,
                 outputVariableName: '',
               }
+            : kind === 'db'
+              ? {
+                  id,
+                  kind: 'db',
+                  label: 'Banco de Dados (SQL)',
+                  x,
+                  y,
+                  connectionId: dbConnections[0]?.id ?? '',
+                  query: 'SELECT 1 FROM DUAL',
+                  timeoutSeconds: 30,
+                  maxRows: 500,
+                  outputVariableName: '',
+                  rowCountVariableName: '',
+                }
             : kind === 'tibco'
               ? {
                   id,
@@ -852,6 +891,7 @@ export function FlowSection() {
       | Partial<FileNodeData>
       | Partial<IfNodeData>
       | Partial<TibcoNodeData>
+      | Partial<DbNodeData>
   ) => {
     setNodes((prev) =>
       prev.map((n) => (n.id === id ? ({ ...n, ...patch } as FlowNodeData) : n))
@@ -937,7 +977,7 @@ export function FlowSection() {
     e.preventDefault();
     setIsDragOverCanvas(false);
     const kind = (e.dataTransfer.getData(DND_MIME) || e.dataTransfer.getData('text/plain')) as NodeKind;
-    if (kind === 'log' || kind === 'script' || kind === 'http' || kind === 'file' || kind === 'if' || kind === 'tibco') {
+    if (kind === 'log' || kind === 'script' || kind === 'http' || kind === 'file' || kind === 'if' || kind === 'tibco' || kind === 'db') {
       const coords = getStageCoords(e.clientX, e.clientY);
       addNodeAt(kind, Math.max(16, coords.x - NODE_WIDTH / 2), Math.max(16, coords.y - NODE_HEIGHT / 2));
     }
@@ -1095,6 +1135,7 @@ export function FlowSection() {
         n.kind === 'file' ||
         n.kind === 'if' ||
         n.kind === 'tibco' ||
+        n.kind === 'db' ||
         (n.kind === 'log' && Boolean(n.message?.trim()))
     );
     if (!hasRunnableWork) {
@@ -1123,6 +1164,19 @@ export function FlowSection() {
             setEditorError('Informe o caminho do arquivo/pasta na condição de arquivo do nó "IF".');
             return;
           }
+        }
+      }
+      if (node.kind === 'db') {
+        const conn = dbConnections.find((c) => c.id === node.connectionId);
+        if (!conn) {
+          setSelectedNodeId(node.id);
+          setEditorError('Selecione uma conexão ativa no nó "Banco de Dados (SQL)" (cadastre no menu Bancos de Dados).');
+          return;
+        }
+        if (!node.query.trim()) {
+          setSelectedNodeId(node.id);
+          setEditorError('Informe a query SQL no nó "Banco de Dados (SQL)".');
+          return;
         }
       }
       if (node.kind === 'tibco') {
@@ -1457,7 +1511,20 @@ export function FlowSection() {
           continue;
         }
 
-        if (node.kind === 'tibco') {
+        if (node.kind === 'db') {
+        const conn = dbConnections.find((c) => c.id === node.connectionId);
+        if (!conn) {
+          setSelectedNodeId(node.id);
+          setEditorError('Selecione uma conexão ativa no nó "Banco de Dados (SQL)" (cadastre no menu Bancos de Dados).');
+          return;
+        }
+        if (!node.query.trim()) {
+          setSelectedNodeId(node.id);
+          setEditorError('Informe a query SQL no nó "Banco de Dados (SQL)".');
+          return;
+        }
+      }
+      if (node.kind === 'tibco') {
         const agent = agents.find((a) => a.id === node.selectedAgentId);
         if (!agent) {
           setSelectedNodeId(node.id);
@@ -1632,6 +1699,66 @@ export function FlowSection() {
               .map(([k, val]) => `${k}=${val.length > 80 ? `${val.slice(0, 80)}...` : val}`)
               .join(', ')}\n`;
           }
+          setConsoleLog(accumulatedOutput);
+          setNodeStates((prev) => ({ ...prev, [node.id]: 'succeeded' }));
+          activateOutgoing(node.id);
+          continue;
+        }
+
+        if (node.kind === 'db') {
+          const conn = dbConnections.find((c) => c.id === node.connectionId)!;
+          const resolvedQuery = substituteVariables(node.query, runtimeVars);
+
+          accumulatedOutput += `\n[SQL • ${node.label}] Executando em "${conn.name}" (${conn.dbType})...\n`;
+          accumulatedOutput += `→ Query: ${resolvedQuery.length > 300 ? `${resolvedQuery.slice(0, 300)}...` : resolvedQuery}\n`;
+          setConsoleLog(accumulatedOutput);
+
+          const res = await executeDbQuery({
+            connectionId: conn.id,
+            query: resolvedQuery,
+            timeoutSeconds: node.timeoutSeconds || 30,
+            maxRows: node.maxRows || 500,
+          });
+
+          accumulatedOutput += `→ ${res.message}\n`;
+          if (res.queryType === 'SELECT' && res.rows.length > 0) {
+            const previewRows = JSON.stringify(res.rows.slice(0, 10), null, 2);
+            accumulatedOutput += `→ Resultado (primeiras ${Math.min(res.rows.length, 10)} de ${res.rowCount} linhas):\n${previewRows}\n`;
+          }
+
+          const updatedVars: Record<string, string> = {};
+          const outVar = node.outputVariableName?.trim();
+          if (outVar) {
+            const varDef = variables.find((v) => v.name.trim() === outVar);
+            if (res.queryType === 'SELECT') {
+              if (
+                res.rows.length === 1 &&
+                res.columns.length === 1 &&
+                varDef?.valueType !== 'list'
+              ) {
+                const singleVal = res.rows[0][res.columns[0]];
+                updatedVars[outVar] = singleVal == null ? '' : String(singleVal);
+              } else {
+                updatedVars[outVar] = JSON.stringify(res.rows);
+              }
+            } else {
+              updatedVars[outVar] = String(res.affectedRows);
+            }
+          }
+
+          const countVar = node.rowCountVariableName?.trim();
+          if (countVar) {
+            updatedVars[countVar] = String(res.queryType === 'SELECT' ? res.rowCount : res.affectedRows);
+          }
+
+          if (Object.keys(updatedVars).length > 0) {
+            Object.assign(runtimeVars, updatedVars);
+            setCapturedOutputs((prev) => ({ ...prev, ...updatedVars }));
+            accumulatedOutput += `[Variáveis Atualizadas] ${Object.entries(updatedVars)
+              .map(([k, val]) => `${k}=${val.length > 80 ? `${val.slice(0, 80)}...` : val}`)
+              .join(', ')}\n`;
+          }
+
           setConsoleLog(accumulatedOutput);
           setNodeStates((prev) => ({ ...prev, [node.id]: 'succeeded' }));
           activateOutgoing(node.id);
@@ -2189,6 +2316,31 @@ export function FlowSection() {
               <div
                 className="flow-palette-item"
                 draggable={!running}
+                onDragStart={(e) => handlePaletteDragStart(e, 'db')}
+              >
+                <GripVertical size={15} color="#94a3b8" />
+                <div className="flow-node-icon flow-node-icon--db">
+                  <Database size={15} />
+                </div>
+                <div className="flow-palette-item-info">
+                  <div className="flow-palette-item-title">Banco de Dados (SQL)</div>
+                  <div className="flow-palette-item-desc">Oracle / Postgres / SQL</div>
+                </div>
+                <button
+                  type="button"
+                  className="sei-btn sei-btn-secondary sei-btn-sm"
+                  style={{ padding: '4px 6px' }}
+                  onClick={() => addNodeAt('db', 260 + nodes.length * 40, 260 + nodes.length * 30)}
+                  disabled={running}
+                  title="Adicionar nó Banco de Dados (SQL)"
+                >
+                  <Plus size={13} />
+                </button>
+              </div>
+
+              <div
+                className="flow-palette-item"
+                draggable={!running}
                 onDragStart={(e) => handlePaletteDragStart(e, 'tibco')}
               >
                 <GripVertical size={15} color="#94a3b8" />
@@ -2522,6 +2674,8 @@ export function FlowSection() {
                                   ? 'flow-node-icon--http'
                                   : node.kind === 'file'
                                     ? 'flow-node-icon--file'
+                                    : node.kind === 'db'
+                                      ? 'flow-node-icon--db'
                                     : node.kind === 'tibco'
                                       ? 'flow-node-icon--tibco'
                                     : node.kind === 'if'
@@ -2535,6 +2689,8 @@ export function FlowSection() {
                               <Globe size={16} />
                             ) : node.kind === 'file' ? (
                               <FolderOpen size={16} />
+                            ) : node.kind === 'db' ? (
+                              <Database size={16} />
                             ) : node.kind === 'tibco' ? (
                               <Radio size={16} />
                             ) : node.kind === 'if' ? (
@@ -2552,6 +2708,8 @@ export function FlowSection() {
                                   ? `HTTP ${node.method}`
                                   : node.kind === 'file'
                                     ? FILE_ACTION_LABELS[node.action]
+                                    : node.kind === 'db'
+                                      ? `SQL (${dbConnections.find((c) => c.id === node.connectionId)?.dbType || 'DB'})`
                                     : node.kind === 'tibco'
                                       ? node.dryRun
                                         ? 'TIBCO RV (Dry-Run)'
@@ -2601,6 +2759,22 @@ export function FlowSection() {
                               <span>{agent ? agent.name : 'Sem agente'}</span>
                               <span>
                                 {node.outputVariableName ? `→ ${node.outputVariableName}` : node.action}
+                              </span>
+                            </div>
+                          </>
+                        ) : node.kind === 'db' ? (
+                          <>
+                            <div className="flow-node-preview" title={node.query}>
+                              {node.query || '(sem query SQL)'}
+                            </div>
+                            <div className="flow-node-meta">
+                              <span>{dbConnections.find((c) => c.id === node.connectionId)?.name || 'Sem conexão'}</span>
+                              <span>
+                                {node.outputVariableName
+                                  ? `→ ${node.outputVariableName}`
+                                  : node.rowCountVariableName
+                                    ? `linhas → ${node.rowCountVariableName}`
+                                    : 'SQL'}
                               </span>
                             </div>
                           </>
@@ -2999,6 +3173,8 @@ export function FlowSection() {
                             ? 'Nó: Chamar API'
                             : selectedNode.kind === 'file'
                               ? 'Nó: Arquivo'
+                              : selectedNode.kind === 'db'
+                                ? 'Nó: Banco de Dados (SQL)'
                               : selectedNode.kind === 'tibco'
                                 ? 'Nó: TIBCO Rendezvous'
                               : selectedNode.kind === 'if'
@@ -3115,6 +3291,137 @@ export function FlowSection() {
                                   ))}
                               </div>
                             )}
+                          </div>
+                        </>
+                      ) : selectedNode.kind === 'db' ? (
+                        <>
+                          <div className="sei-field">
+                            <label htmlFor="node-db-conn">Conexão de Banco</label>
+                            <select
+                              id="node-db-conn"
+                              className="sei-select"
+                              value={selectedNode.connectionId}
+                              onChange={(e) => updateNode(selectedNode.id, { connectionId: e.target.value })}
+                            >
+                              <option value="">Selecione uma conexão salva...</option>
+                              {dbConnections.map((c) => (
+                                <option key={c.id} value={c.id}>
+                                  {c.name} ({c.dbType})
+                                </option>
+                              ))}
+                            </select>
+                            {dbConnections.length === 0 && (
+                              <div style={{ fontSize: 11.5, color: '#b45309', marginTop: 4 }}>
+                                Cadastre conexões no menu "Bancos de Dados".
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="sei-field">
+                            <label htmlFor="node-db-query">Query SQL (aceita {'{{VARIAVEL}}'})</label>
+                            <textarea
+                              id="node-db-query"
+                              className="sei-textarea"
+                              rows={6}
+                              style={{ fontFamily: 'monospace', fontSize: 12 }}
+                              value={selectedNode.query}
+                              onChange={(e) => updateNode(selectedNode.id, { query: e.target.value })}
+                              placeholder="Ex.: INSERT INTO minha_tabela (col) VALUES ('{{MINHA_VAR}}')"
+                            />
+                            {variables.filter((v) => v.name.trim()).length > 0 && (
+                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 6 }}>
+                                {variables
+                                  .filter((v) => v.name.trim())
+                                  .map((v) => (
+                                    <button
+                                      key={v.id}
+                                      type="button"
+                                      className="sei-btn sei-btn-secondary sei-btn-sm"
+                                      style={{ fontSize: 11, padding: '2px 6px' }}
+                                      onClick={() =>
+                                        updateNode(selectedNode.id, {
+                                          query: `${selectedNode.query}{{${v.name.trim()}}}`,
+                                        })
+                                      }
+                                    >
+                                      + {`{{${v.name.trim()}}}`}
+                                    </button>
+                                  ))}
+                              </div>
+                            )}
+                          </div>
+
+                          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                            <div className="sei-field">
+                              <label htmlFor="node-db-timeout">Timeout (s)</label>
+                              <input
+                                id="node-db-timeout"
+                                className="sei-input"
+                                type="number"
+                                min={1}
+                                max={300}
+                                value={selectedNode.timeoutSeconds}
+                                onChange={(e) =>
+                                  updateNode(selectedNode.id, { timeoutSeconds: Number(e.target.value) || 30 })
+                                }
+                              />
+                            </div>
+                            <div className="sei-field">
+                              <label htmlFor="node-db-maxrows">Máx. linhas (SELECT)</label>
+                              <input
+                                id="node-db-maxrows"
+                                className="sei-input"
+                                type="number"
+                                min={1}
+                                max={5000}
+                                value={selectedNode.maxRows}
+                                onChange={(e) =>
+                                  updateNode(selectedNode.id, { maxRows: Number(e.target.value) || 500 })
+                                }
+                              />
+                            </div>
+                          </div>
+
+                          <div className="sei-field">
+                            <label htmlFor="node-db-outvar">Salvar resultado na variável (opcional)</label>
+                            <select
+                              id="node-db-outvar"
+                              className="sei-select"
+                              value={selectedNode.outputVariableName || ''}
+                              onChange={(e) =>
+                                updateNode(selectedNode.id, { outputVariableName: e.target.value })
+                              }
+                            >
+                              <option value="">Não salvar resultado (ex.: apenas INSERT)</option>
+                              {variables
+                                .filter((v) => v.name.trim())
+                                .map((v) => (
+                                  <option key={v.id} value={v.name.trim()}>
+                                    {v.name.trim()} ({v.scope} • {v.valueType})
+                                  </option>
+                                ))}
+                            </select>
+                          </div>
+
+                          <div className="sei-field">
+                            <label htmlFor="node-db-countvar">Salvar qtd. linhas / afetadas (opcional, int)</label>
+                            <select
+                              id="node-db-countvar"
+                              className="sei-select"
+                              value={selectedNode.rowCountVariableName || ''}
+                              onChange={(e) =>
+                                updateNode(selectedNode.id, { rowCountVariableName: e.target.value })
+                              }
+                            >
+                              <option value="">Não salvar contagem</option>
+                              {variables
+                                .filter((v) => v.name.trim() && v.valueType === 'int')
+                                .map((v) => (
+                                  <option key={v.id} value={v.name.trim()}>
+                                    {v.name.trim()} ({v.scope} • int)
+                                  </option>
+                                ))}
+                            </select>
                           </div>
                         </>
                       ) : selectedNode.kind === 'tibco' ? (

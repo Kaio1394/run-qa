@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { History, Home, Radio, Server, Settings, LogOut, ShieldCheck, Workflow } from 'lucide-react';
+import { Database, History, Home, Radio, Server, Settings, LogOut, ShieldCheck, Workflow } from 'lucide-react';
 import { ApiVersionDto, getApiVersion, UserDto } from '../api/client';
 import { HomeSection } from '../components/HomeSection';
 import { AgentApisSection } from '../components/AgentApisSection';
@@ -7,8 +7,16 @@ import { FlowSection } from '../components/FlowSection';
 import { ExecutionsSection } from '../components/ExecutionsSection';
 import { SettingsSection } from '../components/SettingsSection';
 import { TibcoTemplatesSection } from '../components/TibcoTemplatesSection';
+import { DbConnectionsSection } from '../components/DbConnectionsSection';
 
-export type ActiveTab = 'home' | 'agent-apis' | 'tibco-templates' | 'flow' | 'executions' | 'settings';
+export type ActiveTab =
+  | 'home'
+  | 'agent-apis'
+  | 'db-connections'
+  | 'tibco-templates'
+  | 'flow'
+  | 'executions'
+  | 'settings';
 
 interface DashboardPageProps {
   user: UserDto;
@@ -78,6 +86,14 @@ export function DashboardPage({ user, onLogout }: DashboardPageProps) {
             </button>
             <button
               type="button"
+              className={`sei-nav-item ${activeTab === 'db-connections' ? 'active' : ''}`}
+              onClick={() => setActiveTab('db-connections')}
+            >
+              <Database size={16} />
+              Bancos de Dados
+            </button>
+            <button
+              type="button"
               className={`sei-nav-item ${activeTab === 'tibco-templates' ? 'active' : ''}`}
               onClick={() => setActiveTab('tibco-templates')}
             >
@@ -121,6 +137,7 @@ export function DashboardPage({ user, onLogout }: DashboardPageProps) {
             />
           )}
           {activeTab === 'agent-apis' && <AgentApisSection user={user} />}
+          {activeTab === 'db-connections' && <DbConnectionsSection />}
           {activeTab === 'tibco-templates' && <TibcoTemplatesSection />}
           {activeTab === 'flow' && <FlowSection />}
           {activeTab === 'executions' && <ExecutionsSection />}

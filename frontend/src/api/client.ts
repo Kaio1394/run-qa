@@ -590,3 +590,117 @@ export function executeAgentTibcoSend(
     body: JSON.stringify(payload),
   });
 }
+
+// Database Connections & SQL Execution (Backend)
+export type DbType = 'ORACLE' | 'POSTGRESQL' | 'MYSQL' | 'SQLSERVER' | 'H2';
+
+export interface DbConnectionDto {
+  id: string;
+  name: string;
+  dbType: DbType;
+  host: string | null;
+  port: number | null;
+  databaseName: string | null;
+  jdbcUrl: string | null;
+  username: string | null;
+  hasPassword: boolean;
+  description: string | null;
+  active: boolean;
+  createdBy: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DbConnectionTestResponseDto {
+  reachable: boolean;
+  resolvedJdbcUrl: string;
+  durationMs: number;
+  message: string;
+}
+
+export interface DbQueryExecuteResponseDto {
+  success: boolean;
+  queryType: 'SELECT' | 'UPDATE';
+  columns: string[];
+  rows: Record<string, unknown>[];
+  rowCount: number;
+  affectedRows: number;
+  durationMs: number;
+  message: string;
+}
+
+export function getDbConnections(): Promise<DbConnectionDto[]> {
+  return request<DbConnectionDto[]>('/api/v1/db-connections', { method: 'GET' });
+}
+
+export function createDbConnection(payload: {
+  name: string;
+  dbType: DbType;
+  host?: string;
+  port?: number | null;
+  databaseName?: string;
+  jdbcUrl?: string;
+  username?: string;
+  password?: string;
+  description?: string;
+  active?: boolean;
+}): Promise<DbConnectionDto> {
+  return request<DbConnectionDto>('/api/v1/db-connections', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateDbConnection(payload: {
+  id: string;
+  name?: string;
+  dbType?: DbType;
+  host?: string;
+  port?: number | null;
+  databaseName?: string;
+  jdbcUrl?: string;
+  username?: string;
+  password?: string;
+  description?: string;
+  active?: boolean;
+}): Promise<DbConnectionDto> {
+  return request<DbConnectionDto>('/api/v1/db-connections', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteDbConnection(id: string): Promise<void> {
+  return request<void>('/api/v1/db-connections', {
+    method: 'DELETE',
+    body: JSON.stringify({ id }),
+  });
+}
+
+export function testDbConnection(payload: {
+  connectionId?: string;
+  dbType?: DbType;
+  host?: string;
+  port?: number | null;
+  databaseName?: string;
+  jdbcUrl?: string;
+  username?: string;
+  password?: string;
+}): Promise<DbConnectionTestResponseDto> {
+  return request<DbConnectionTestResponseDto>('/api/v1/db-connections/test', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function executeDbQuery(payload: {
+  connectionId: string;
+  query: string;
+  timeoutSeconds?: number;
+  maxRows?: number;
+}): Promise<DbQueryExecuteResponseDto> {
+  return request<DbQueryExecuteResponseDto>('/api/v1/db-connections/execute', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
