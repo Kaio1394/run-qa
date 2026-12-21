@@ -1,0 +1,132 @@
+name: Build & Publish Offline Release ZIPs
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-package:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build & test Backend Java (run-qa-api.jar)
+        working-directory: backend
+        run: |
+          chmod +x mvnw
+          ./mvnw -B clean package -Dgit.commit="${GITHUB_SHA::7}"
+
+      - name: Build & test Agent Java (run-qa-agent.jar)
+        working-directory: api-agent
+        run: |
+          chmod +x mvnw
+          ./mvnw -B clean package -Dgit.commit="${GITHUB_SHA::7}"
+
+      - name: Test Backend Python (3.6+ stdlib)
+        working-directory: backend-python
+        run: python3 test_backend.py
+
+      - name: Test Agent Python (3.6+ stdlib)
+        working-directory: api-agent-python-stdlib
+        run: python3 test_agent.py
+
+      - name: Build Frontend (dist/)
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Package Offline Release ZIPs
+        run: |
+          mkdir -p release-zips staging
+
+          # 1. Backend Java (JAR + install-linux.sh)
+          mkdir -p staging/run-qa-backend-java
+          cp backend/target/run-qa-api.jar staging/run-qa-backend-java/run-qa-api.jar
+          cp backend/install-linux.sh staging/run-qa-backend-java/install-linux.sh
+          sed -i 's/\r$//' staging/run-qa-backend-java/install-linux.sh
+          chmod +x staging/run-qa-backend-java/install-linux.sh
+          (cd staging/run-qa-backend-java && zip -r ../../release-zips/run-qa-backend-java.zip .)
+
+          # 2. Backend Python 3.6+ Zero-Dependencias
+          mkdir -p staging/run-qa-backend-python
+          cp backend-python/server.py backend-python/install-linux.sh backend-python/README.md staging/run-qa-backend-python/
+          sed -i 's/\r$//' staging/run-qa-backend-python/install-linux.sh
+          chmod +x staging/run-qa-backend-python/install-linux.sh
+          (cd staging/run-qa-backend-python && zip -r ../../release-zips/run-qa-backend-python.zip .)
+
+          # 3. Agent Java (JAR + install-linux.sh)
+          mkdir -p staging/run-qa-agent-java
+          cp api-agent/target/run-qa-agent.jar staging/run-qa-agent-java/run-qa-agent.jar
+          cp api-agent/install-linux.sh staging/run-qa-agent-java/install-linux.sh
+          sed -i 's/\r$//' staging/run-qa-agent-java/install-linux.sh
+          chmod +x staging/run-qa-agent-java/install-linux.sh
+          (cd staging/run-qa-agent-java && zip -r ../../release-zips/run-qa-agent-java.zip .)
+
+          # 4. Agent Python 3.6+ Zero-Dependencias
+          mkdir -p staging/run-qa-agent-python-py36
+          cp api-agent-python-stdlib/agent.py api-agent-python-stdlib/install-linux.sh api-agent-python-stdlib/README.md staging/run-qa-agent-python-py36/
+          sed -i 's/\r$//' staging/run-qa-agent-python-py36/install-linux.sh
+          chmod +x staging/run-qa-agent-python-py36/install-linux.sh
+          (cd staging/run-qa-agent-python-py36 && zip -r ../../release-zips/run-qa-agent-python-py36.zip .)
+
+          # 5. Frontend (dist/ + install-linux.sh)
+          mkdir -p staging/run-qa-frontend
+          cp -r frontend/dist staging/run-qa-frontend/dist
+          cp frontend/install-linux.sh staging/run-qa-frontend/install-linux.sh
+          sed -i 's/\r$//' staging/run-qa-frontend/install-linux.sh
+          chmod +x staging/run-qa-frontend/install-linux.sh
+          (cd staging/run-qa-frontend && zip -r ../../release-zips/run-qa-frontend.zip .)
+
+          ls -lh release-zips/
+
+      - name: Upload Actions Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: run-qa-offline-bundles
+          path: release-zips/*.zip
+          retention-days: 30
+
+      - name: Publish to GitHub Release (latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="latest"
+          TITLE="Run-QA Offline Bundles (${GITHUB_SHA::7})"
+          NOTES="Pacotes compilados e prontos para instalação offline em servidores Linux (RHEL 8/9, Ubuntu, Debian). Commit: ${GITHUB_SHA}"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES" --target "$GITHUB_SHA"
+            gh release upload "$TAG" release-zips/*.zip --clobber
+          else
+            gh release create "$TAG" release-zips/*.zip \
+              --title "$TITLE" \
+              --notes "$NOTES" \
+              --target "$GITHUB_SHA"
+          fi
