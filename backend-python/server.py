@@ -466,6 +466,28 @@ def handle_login(body):
     }
 
 
+def handle_change_my_password(body, user):
+    current_password = str(body.get("currentPassword") or "")
+    new_password = str(body.get("newPassword") or "")
+    if not current_password:
+        raise ApiError(400, "Senha atual é obrigatória.")
+    if len(new_password) < 6:
+        raise ApiError(400, "A nova senha deve ter pelo menos 6 caracteres.")
+
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM tb_users WHERE id = ?", (user["id"],)).fetchone()
+        if row is None:
+            raise ApiError(404, "Usuário não encontrado.")
+        if not verify_password(current_password, row["password"]):
+            raise ApiError(400, "Senha atual incorreta.")
+        ts = now_iso()
+        conn.execute(
+            "UPDATE tb_users SET password = ?, updated_at = ? WHERE id = ?",
+            (hash_password(new_password), ts, user["id"]),
+        )
+    return 204, None
+
+
 def handle_list_users():
     with get_conn() as conn:
         rows = conn.execute("SELECT * FROM tb_users ORDER BY LOWER(username) ASC").fetchall()
@@ -1043,6 +1065,12 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/api/v1/me":
                 user = self._authenticate()
                 self._send_json(200, user)
+                return
+
+            if method == "PUT" and path == "/api/v1/me/password":
+                user = self._authenticate()
+                code, res = handle_change_my_password(self._read_json_body(), user)
+                self._send_json(code, res)
                 return
 
             # Users (ADMIN only)

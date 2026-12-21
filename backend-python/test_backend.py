@@ -102,7 +102,7 @@ class TestStdlibBackend(unittest.TestCase):
         self.assertEqual(code, 201)
         self.assertEqual(cu["role"], "COMMON")
 
-        # 6. COMMON login & 403 on ADMIN-only routes
+        # 6. COMMON login, self password change, & 403 on ADMIN-only routes
         code, login = self._req(
             "POST",
             "/api/v1/auth/login",
@@ -110,6 +110,32 @@ class TestStdlibBackend(unittest.TestCase):
         )
         self.assertEqual(code, 200)
         common_token = login["token"]
+
+        # Wrong currentPassword -> 400
+        code, _ = self._req(
+            "PUT",
+            "/api/v1/me/password",
+            body={"currentPassword": "wrongpass", "newPassword": "newpass123"},
+            token=common_token,
+        )
+        self.assertEqual(code, 400)
+
+        # Correct currentPassword -> 204 and can login with new password
+        code, _ = self._req(
+            "PUT",
+            "/api/v1/me/password",
+            body={"currentPassword": "tester123", "newPassword": "newpass123"},
+            token=common_token,
+        )
+        self.assertEqual(code, 204)
+
+        code, login2 = self._req(
+            "POST",
+            "/api/v1/auth/login",
+            body={"username": "tester_py", "password": "newpass123"},
+        )
+        self.assertEqual(code, 200)
+        common_token = login2["token"]
 
         code, _ = self._req("GET", "/api/v1/users", token=common_token)
         self.assertEqual(code, 403)

@@ -135,6 +135,33 @@ class RunQaApiIntegrationTest {
         String commonToken = objectMapper.readTree(commonLogin.getResponse().getContentAsString())
                 .get("token").asText();
 
+        // COMMON user changes own password (wrong currentPassword -> 400, valid -> 204)
+        mockMvc.perform(put("/api/v1/me/password")
+                        .header("Authorization", "Bearer " + commonToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "currentPassword", "wrongpass",
+                                "newPassword", "newtester123"
+                        ))))
+                .andExpect(status().isBadRequest());
+
+        mockMvc.perform(put("/api/v1/me/password")
+                        .header("Authorization", "Bearer " + commonToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "currentPassword", "tester123",
+                                "newPassword", "newtester123"
+                        ))))
+                .andExpect(status().isNoContent());
+
+        mockMvc.perform(post("/api/v1/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "username", "tester_qa",
+                                "password", "newtester123"
+                        ))))
+                .andExpect(status().isOk());
+
         // COMMON user cannot access /api/v1/users
         mockMvc.perform(get("/api/v1/users")
                         .header("Authorization", "Bearer " + commonToken))

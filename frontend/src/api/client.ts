@@ -150,6 +150,13 @@ export function getMe(): Promise<UserDto> {
   return request<UserDto>('/api/v1/me', { method: 'GET' });
 }
 
+export function changeMyPassword(currentPassword: string, newPassword: string): Promise<void> {
+  return request<void>('/api/v1/me/password', {
+    method: 'PUT',
+    body: JSON.stringify({ currentPassword, newPassword }),
+  });
+}
+
 export function getApiVersion(): Promise<ApiVersionDto> {
   return request<ApiVersionDto>('/api/v1/public/version', { method: 'GET' }, false);
 }
