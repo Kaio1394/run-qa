@@ -1,13 +1,14 @@
 import { useEffect, useState } from 'react';
-import { History, Home, Server, Settings, LogOut, ShieldCheck, Workflow } from 'lucide-react';
+import { History, Home, Radio, Server, Settings, LogOut, ShieldCheck, Workflow } from 'lucide-react';
 import { ApiVersionDto, getApiVersion, UserDto } from '../api/client';
 import { HomeSection } from '../components/HomeSection';
 import { AgentApisSection } from '../components/AgentApisSection';
 import { FlowSection } from '../components/FlowSection';
 import { ExecutionsSection } from '../components/ExecutionsSection';
 import { SettingsSection } from '../components/SettingsSection';
+import { TibcoTemplatesSection } from '../components/TibcoTemplatesSection';
 
-export type ActiveTab = 'home' | 'agent-apis' | 'flow' | 'executions' | 'settings';
+export type ActiveTab = 'home' | 'agent-apis' | 'tibco-templates' | 'flow' | 'executions' | 'settings';
 
 interface DashboardPageProps {
   user: UserDto;
@@ -77,6 +78,14 @@ export function DashboardPage({ user, onLogout }: DashboardPageProps) {
             </button>
             <button
               type="button"
+              className={`sei-nav-item ${activeTab === 'tibco-templates' ? 'active' : ''}`}
+              onClick={() => setActiveTab('tibco-templates')}
+            >
+              <Radio size={16} />
+              Templates TIBCO
+            </button>
+            <button
+              type="button"
               className={`sei-nav-item ${activeTab === 'flow' ? 'active' : ''}`}
               onClick={() => setActiveTab('flow')}
             >
@@ -112,6 +121,7 @@ export function DashboardPage({ user, onLogout }: DashboardPageProps) {
             />
           )}
           {activeTab === 'agent-apis' && <AgentApisSection user={user} />}
+          {activeTab === 'tibco-templates' && <TibcoTemplatesSection />}
           {activeTab === 'flow' && <FlowSection />}
           {activeTab === 'executions' && <ExecutionsSection />}
           {activeTab === 'settings' && <SettingsSection user={user} />}

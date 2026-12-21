@@ -185,6 +185,59 @@ class TestStdlibAgent(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertFalse(res["exists"])
 
+    def test_tibco_send_dry_run_with_placeholders(self):
+        token = make_jwt(self.secret)
+        config_json = json.dumps({
+            "tibcoConfig": {
+                "daemon": "tibco.trade.daemon",
+                "network": "tibco.indicator.network",
+                "service": "tibco.indicator.service",
+            },
+            "messages": [
+                {
+                    "tags": [
+                        {
+                            "20000": {"type": "FIX", "value": "@MESSAGE@"},
+                            "20001": {"type": "STRING", "value": "GPS_MOCK.@COUNT_MILLISECONDS@.@SEQ_NUM(counter_indicator)@"},
+                            "20031": {"type": "LONG", "value": "@SEQ_NUM(counter_indicator)@"},
+                            "20035": {"type": "STRING", "value": "@DATETIME@"},
+                            "20040": {"type": "LONG", "value": "@COUNT_MILLISECONDS@"},
+                        }
+                    ]
+                }
+            ],
+        })
+        csv_content = (
+            "subject;mensagem\n"
+            "V2.GPS.IA.UMDF.TRADE.1;8=FIXT.1.1|52=@DATE@195514432|75=@DATE@\n"
+            "V2.GPS.IA.UMDF.TRADE.2;8=FIXT.1.1|52=@DATE@195514433|75=@DATE@\n"
+        )
+        code, res = self._req(
+            "POST",
+            "/api/v1/tibco/send",
+            body={
+                "configJson": config_json,
+                "csvContent": csv_content,
+                "daemon": "tcp:10.0.0.1:7500",
+                "baseDate": "20261221",
+                "dryRun": True,
+            },
+            token=token,
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(res["success"])
+        self.assertTrue(res["dryRun"])
+        self.assertEqual(res["sentCount"], 2)
+        self.assertEqual(res["resolvedConfig"]["daemon"], "tcp:10.0.0.1:7500")
+        first = res["preview"][0]
+        second = res["preview"][1]
+        self.assertEqual(first["subject"], "V2.GPS.IA.UMDF.TRADE.1")
+        self.assertIn("52=20261221195514432", first["tags"]["20000"]["value"])
+        self.assertEqual(first["tags"]["20031"]["value"], "1")
+        self.assertTrue(first["tags"]["20001"]["value"].endswith(".1"))
+        self.assertEqual(second["tags"]["20031"]["value"], "2")
+        self.assertTrue(second["tags"]["20001"]["value"].endswith(".2"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

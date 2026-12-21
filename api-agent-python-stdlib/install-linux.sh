@@ -13,6 +13,7 @@ DEFAULT_CORS_ORIGINS="*"
 DEFAULT_SERVICE_NAME="run-qa-agent-py36"
 DEFAULT_INSTALL_DIR="/opt/run-qa-agent-py36"
 DEFAULT_RUN_USER="root"
+DEFAULT_TIBRV_LIB_PATH=""
 
 APP_PORT="${APP_PORT:-$DEFAULT_PORT}"
 JWT_SECRET="${JWT_SECRET:-$DEFAULT_JWT_SECRET}"
@@ -21,6 +22,7 @@ CORS_ORIGINS="${CORS_ORIGINS:-$DEFAULT_CORS_ORIGINS}"
 SERVICE_NAME="${SERVICE_NAME:-$DEFAULT_SERVICE_NAME}"
 INSTALL_DIR="${INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
 RUN_USER="${RUN_USER:-$DEFAULT_RUN_USER}"
+TIBRV_LIB_PATH="${TIBRV_LIB_PATH:-$DEFAULT_TIBRV_LIB_PATH}"
 NON_INTERACTIVE="false"
 UNINSTALL="false"
 
@@ -38,6 +40,7 @@ Opcoes:
   --service-name NAME      Nome do servico systemd (padrao: ${DEFAULT_SERVICE_NAME})
   --install-dir DIR        Diretorio de instalacao (padrao: ${DEFAULT_INSTALL_DIR})
   --user USER              Usuario Linux que executara o servico (padrao: ${DEFAULT_RUN_USER})
+  --tibrv-lib-path PATH    Caminho da pasta ou arquivo libtibrv64.so/libtibrv.so (opcional)
   --non-interactive        Nao faz perguntas interativas
   --uninstall              Remove o servico systemd e o diretorio de instalacao
   -h, --help               Mostra esta ajuda
@@ -56,6 +59,7 @@ while [[ $# -gt 0 ]]; do
     --service-name) SERVICE_NAME="$2"; shift 2 ;;
     --install-dir) INSTALL_DIR="$2"; shift 2 ;;
     --user) RUN_USER="$2"; shift 2 ;;
+    --tibrv-lib-path) TIBRV_LIB_PATH="$2"; shift 2 ;;
     --non-interactive) NON_INTERACTIVE="true"; shift ;;
     --uninstall) UNINSTALL="true"; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -131,6 +135,7 @@ JWT_SECRET=${JWT_SECRET}
 JWT_ISSUER=${JWT_ISSUER}
 APP_CORS_ORIGINS=${CORS_ORIGINS}
 CORS_ORIGINS=${CORS_ORIGINS}
+TIBRV_LIB_PATH=${TIBRV_LIB_PATH}
 PYTHONUNBUFFERED=1
 EOF
 chmod 640 "${INSTALL_DIR}/environment"

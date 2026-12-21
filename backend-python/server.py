@@ -172,6 +172,18 @@ CREATE TABLE IF NOT EXISTS tb_workflow_executions (
 
 CREATE INDEX IF NOT EXISTS idx_workflow_executions_started_at ON tb_workflow_executions(started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_workflow_executions_executed_by ON tb_workflow_executions(executed_by);
+
+CREATE TABLE IF NOT EXISTS tb_tibco_templates (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    description TEXT,
+    config_json TEXT NOT NULL,
+    created_by TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tibco_templates_name ON tb_tibco_templates(name);
 """
 
 
@@ -378,6 +390,18 @@ def row_to_execution(row):
         "startedAt": row["started_at"],
         "finishedAt": row["finished_at"],
         "durationMs": row["duration_ms"],
+    }
+
+
+def row_to_tibco_template(row):
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "description": row["description"],
+        "configJson": row["config_json"],
+        "createdBy": row["created_by"],
+        "createdAt": row["created_at"],
+        "updatedAt": row["updated_at"],
     }
 
 
@@ -939,6 +963,92 @@ def handle_finish_execution(execution_id, body):
     return 200, row_to_execution(updated)
 
 
+def _validate_json_string(raw):
+    try:
+        json.loads(raw)
+    except Exception:
+        raise ApiError(400, "O conteúdo de configJson não é um JSON válido.")
+
+
+def handle_list_tibco_templates():
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM tb_tibco_templates ORDER BY updated_at DESC").fetchall()
+    return 200, [row_to_tibco_template(r) for r in rows]
+
+
+def handle_create_tibco_template(body, user):
+    name = str(body.get("name") or "").strip()
+    config_json = str(body.get("configJson") or "").strip()
+    if not name or len(name) > 150:
+        raise ApiError(400, "Nome do template é obrigatório (máx. 150 caracteres).")
+    if not config_json:
+        raise ApiError(400, "O JSON de configuração do template é obrigatório.")
+    _validate_json_string(config_json)
+
+    with get_conn() as conn:
+        if conn.execute("SELECT id FROM tb_tibco_templates WHERE name = ?", (name,)).fetchone():
+            raise ApiError(400, "Já existe um template TIBCO cadastrado com o nome '%s'." % name)
+        tid = str(uuid.uuid4())
+        ts = now_iso()
+        conn.execute(
+            """
+            INSERT INTO tb_tibco_templates (id, name, description, config_json, created_by, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (tid, name, norm_opt(body.get("description")), config_json, user["username"], ts, ts),
+        )
+        row = conn.execute("SELECT * FROM tb_tibco_templates WHERE id = ?", (tid,)).fetchone()
+    return 201, row_to_tibco_template(row)
+
+
+def handle_update_tibco_template(body):
+    tid = str(body.get("id") or "").strip()
+    if not tid:
+        raise ApiError(400, "ID do template é obrigatório.")
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM tb_tibco_templates WHERE id = ?", (tid,)).fetchone()
+        if row is None:
+            raise ApiError(404, "Template TIBCO não encontrado.")
+
+        name = row["name"]
+        if body.get("name") is not None and str(body.get("name")).strip():
+            new_n = str(body.get("name")).strip()
+            if new_n.lower() != name.lower():
+                if conn.execute("SELECT id FROM tb_tibco_templates WHERE name = ?", (new_n,)).fetchone():
+                    raise ApiError(400, "Já existe um template TIBCO cadastrado com o nome '%s'." % new_n)
+            name = new_n
+
+        desc = norm_opt(body.get("description")) if "description" in body else row["description"]
+        config_json = row["config_json"]
+        if body.get("configJson") is not None and str(body.get("configJson")).strip():
+            cand = str(body.get("configJson")).strip()
+            _validate_json_string(cand)
+            config_json = cand
+        ts = now_iso()
+
+        conn.execute(
+            """
+            UPDATE tb_tibco_templates
+               SET name = ?, description = ?, config_json = ?, updated_at = ?
+             WHERE id = ?
+            """,
+            (name, desc, config_json, ts, tid),
+        )
+        updated = conn.execute("SELECT * FROM tb_tibco_templates WHERE id = ?", (tid,)).fetchone()
+    return 200, row_to_tibco_template(updated)
+
+
+def handle_delete_tibco_template(body):
+    tid = str(body.get("id") or "").strip()
+    if not tid:
+        raise ApiError(400, "ID do template é obrigatório.")
+    with get_conn() as conn:
+        if not conn.execute("SELECT id FROM tb_tibco_templates WHERE id = ?", (tid,)).fetchone():
+            raise ApiError(404, "Template TIBCO não encontrado.")
+        conn.execute("DELETE FROM tb_tibco_templates WHERE id = ?", (tid,))
+    return 204, None
+
+
 # ---------------------------------------------------------------------------
 # HTTP Server (Python 3.6+ ThreadingMixIn + HTTPServer)
 # ---------------------------------------------------------------------------
@@ -1131,6 +1241,22 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
                     code, res = handle_update_workflow(self._read_json_body())
                 elif method == "DELETE":
                     code, res = handle_delete_workflow(self._read_json_body())
+                else:
+                    raise ApiError(405, "Método não permitido.")
+                self._send_json(code, res)
+                return
+
+            # TIBCO Templates
+            if path == "/api/v1/tibco-templates":
+                user = self._authenticate()
+                if method == "GET":
+                    code, res = handle_list_tibco_templates()
+                elif method == "POST":
+                    code, res = handle_create_tibco_template(self._read_json_body(), user)
+                elif method == "PUT":
+                    code, res = handle_update_tibco_template(self._read_json_body())
+                elif method == "DELETE":
+                    code, res = handle_delete_tibco_template(self._read_json_body())
                 else:
                     raise ApiError(405, "Método não permitido.")
                 self._send_json(code, res)

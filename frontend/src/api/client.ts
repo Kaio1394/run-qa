@@ -501,3 +501,92 @@ export function cancelAgentScript(
     method: 'POST',
   });
 }
+
+// TIBCO Templates (Backend CRUD)
+export interface TibcoTemplateDto {
+  id: string;
+  name: string;
+  description: string | null;
+  configJson: string;
+  createdBy: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function getTibcoTemplates(): Promise<TibcoTemplateDto[]> {
+  return request<TibcoTemplateDto[]>('/api/v1/tibco-templates', { method: 'GET' });
+}
+
+export function createTibcoTemplate(payload: {
+  name: string;
+  description?: string;
+  configJson: string;
+}): Promise<TibcoTemplateDto> {
+  return request<TibcoTemplateDto>('/api/v1/tibco-templates', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateTibcoTemplate(payload: {
+  id: string;
+  name?: string;
+  description?: string;
+  configJson?: string;
+}): Promise<TibcoTemplateDto> {
+  return request<TibcoTemplateDto>('/api/v1/tibco-templates', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteTibcoTemplate(id: string): Promise<void> {
+  return request<void>('/api/v1/tibco-templates', {
+    method: 'DELETE',
+    body: JSON.stringify({ id }),
+  });
+}
+
+// TIBCO RV Send (Agent Endpoint)
+export interface TibcoSendResponseDto {
+  success: boolean;
+  dryRun: boolean;
+  sentCount: number;
+  failedCount: number;
+  libraryLoaded: string | null;
+  resolvedConfig: {
+    daemon: string;
+    network: string;
+    service: string;
+  };
+  preview?: Array<{
+    line: number;
+    subject: string;
+    tags: Record<string, { type: string; value: string }>;
+  }>;
+  message: string;
+}
+
+export function executeAgentTibcoSend(
+  agentBaseUrl: string,
+  payload: {
+    configJson: string;
+    csvPath?: string;
+    csvContent?: string;
+    daemon?: string;
+    network?: string;
+    service?: string;
+    propertiesMap?: Record<string, string>;
+    tibrvLibPath?: string;
+    dryRun?: boolean;
+    delayMs?: number;
+    baseDate?: string;
+    datetimeFormat?: string;
+    fixPipeToSoh?: boolean;
+  }
+): Promise<TibcoSendResponseDto> {
+  return agentRequest<TibcoSendResponseDto>(agentBaseUrl, '/api/v1/tibco/send', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}

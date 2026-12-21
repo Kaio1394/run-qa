@@ -206,7 +206,37 @@ class TestStdlibBackend(unittest.TestCase):
         self.assertEqual(all_ex[0]["executedBy"], "admin")
         self.assertEqual(all_ex[0]["workflowName"], "Fluxo Py Editado")
 
-        # 10. Cleanup deletes
+        # 10. TIBCO Templates CRUD
+        code, tpl = self._req(
+            "POST",
+            "/api/v1/tibco-templates",
+            body={
+                "name": "UMDF Trade",
+                "description": "Template FIX UMDF",
+                "configJson": '{"tibcoConfig":{"daemon":"tcp:7500","network":"","service":"7500"},"messages":[{"tags":[{"20000":{"type":"FIX","value":"@MESSAGE@"}}]}]}',
+            },
+            token=admin_token,
+        )
+        self.assertEqual(code, 201)
+        tpl_id = tpl["id"]
+
+        code, tpls = self._req("GET", "/api/v1/tibco-templates", token=common_token)
+        self.assertEqual(code, 200)
+        self.assertEqual(tpls[0]["name"], "UMDF Trade")
+
+        code, tpl_upd = self._req(
+            "PUT",
+            "/api/v1/tibco-templates",
+            body={"id": tpl_id, "name": "UMDF Trade v2"},
+            token=admin_token,
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(tpl_upd["name"], "UMDF Trade v2")
+
+        code, _ = self._req("DELETE", "/api/v1/tibco-templates", body={"id": tpl_id}, token=admin_token)
+        self.assertEqual(code, 204)
+
+        # 11. Cleanup deletes
         code, _ = self._req("DELETE", "/api/v1/workflows", body={"id": wf_id}, token=admin_token)
         self.assertEqual(code, 204)
         code, _ = self._req("DELETE", "/api/v1/agent-apis", body={"id": agent_id}, token=admin_token)

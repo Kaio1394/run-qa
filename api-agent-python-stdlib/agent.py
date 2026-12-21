@@ -8,12 +8,16 @@ Run-QA Agent — Versão Zero-Dependências (Python 3.6+ Standard Library)
 """
 
 import base64
+import csv
+import ctypes
 import datetime
 import hashlib
 import hmac
+import io
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
@@ -45,8 +49,10 @@ MAX_TIMEOUT = int(os.environ.get("AGENT_SCRIPT_MAX_TIMEOUT", "1800"))
 MAX_OUTPUT_BYTES = int(os.environ.get("AGENT_SCRIPT_MAX_OUTPUT_BYTES", "1048576"))
 HISTORY_LIMIT = int(os.environ.get("AGENT_SCRIPT_HISTORY_LIMIT", "100"))
 ALLOWED_WORKDIR = os.environ.get("AGENT_SCRIPT_ALLOWED_WORKDIR", "").strip()
+TIBRV_LIB_PATH = os.environ.get("TIBRV_LIB_PATH", "").strip()
 
 TERMINAL_STATUSES = set(["SUCCEEDED", "FAILED", "TIMED_OUT", "CANCELLED"])
+SEQ_NUM_RE = re.compile(r"@SEQ_NUM\(([^)]+)\)@")
 
 
 def now_iso():
@@ -515,6 +521,342 @@ def execute_file_action(data):
         return 400, {"httpCode": 400, "message": "Erro na operação de arquivo: %s" % exc, "timestamp": now_iso()}
 
 
+# ---------------------------------------------------------------------------
+# TIBCO Rendezvous Sender (Python 3.6+ ctypes, zero external dependencies)
+# ---------------------------------------------------------------------------
+def _resolve_tibco_placeholders(text, ctx):
+    if text is None:
+        return ""
+    val = str(text)
+    val = val.replace("@DATE@", ctx["date"])
+    val = val.replace("@DATETIME@", ctx["datetime"])
+    val = val.replace("@MILLISECONDS@", ctx["milliseconds"])
+    val = val.replace("@COUNT_MILLISECONDS@", ctx["milliseconds"])
+    val = val.replace("@COUNTER@", ctx["counter"])
+
+    def _seq_repl(match):
+        name = match.group(1).strip()
+        if name not in ctx["msg_seq_cache"]:
+            ctx["seq_counters"][name] = ctx["seq_counters"].get(name, 0) + 1
+            ctx["msg_seq_cache"][name] = str(ctx["seq_counters"][name])
+        return ctx["msg_seq_cache"][name]
+
+    val = SEQ_NUM_RE.sub(_seq_repl, val)
+    if "@MESSAGE@" in val:
+        val = val.replace("@MESSAGE@", ctx["message"])
+    return val
+
+
+def _parse_tibco_csv(csv_text):
+    rows = []
+    reader = csv.reader(io.StringIO(csv_text), delimiter=";")
+    header_seen = False
+    for line_no, cols in enumerate(reader, 1):
+        if not cols or all(not c.strip() for c in cols):
+            continue
+        first = cols[0].strip().lstrip("\ufeff")
+        if not header_seen and first.lower() == "subject":
+            header_seen = True
+            continue
+        header_seen = True
+        subject = first
+        message = ";".join(cols[1:]) if len(cols) > 1 else ""
+        if not subject:
+            continue
+        rows.append({"line": line_no, "subject": subject, "message": message})
+    return rows
+
+
+def _load_tibrv_library(explicit_path):
+    is_win = platform.system().lower().startswith("win")
+    lib_candidates = (
+        ["tibrv64.dll", "tibrv.dll"]
+        if is_win
+        else ["libtibrv64.so", "libtibrv.so"]
+    )
+    target = (explicit_path or "").strip() or TIBRV_LIB_PATH
+    searched = []
+
+    if target:
+        if os.path.isdir(target):
+            if is_win:
+                os.environ["PATH"] = target + os.pathsep + os.environ.get("PATH", "")
+                if hasattr(os, "add_dll_directory"):
+                    try:
+                        os.add_dll_directory(target)
+                    except Exception:
+                        pass
+            for name in lib_candidates:
+                cand = os.path.join(target, name)
+                searched.append(cand)
+                if os.path.isfile(cand):
+                    return ctypes.CDLL(cand), cand
+            raise OSError("Nenhuma biblioteca TIBCO RV (%s) encontrada na pasta: %s" % (", ".join(lib_candidates), target))
+        elif os.path.isfile(target):
+            parent = os.path.dirname(os.path.abspath(target))
+            if is_win and parent:
+                os.environ["PATH"] = parent + os.pathsep + os.environ.get("PATH", "")
+                if hasattr(os, "add_dll_directory"):
+                    try:
+                        os.add_dll_directory(parent)
+                    except Exception:
+                        pass
+            return ctypes.CDLL(target), target
+        else:
+            raise OSError("Caminho da biblioteca TIBCO RV não encontrado: " + target)
+
+    # Fallback: system library search (LD_LIBRARY_PATH / PATH)
+    last_err = None
+    for name in lib_candidates:
+        searched.append(name)
+        try:
+            return ctypes.CDLL(name), name
+        except OSError as exc:
+            last_err = exc
+    raise OSError(
+        "Biblioteca nativa TIBCO RV não encontrada (%s). Configure TIBRV_LIB_PATH no agente ou informe o caminho no nó. Detalhe: %s"
+        % (", ".join(searched), last_err)
+    )
+
+
+def _send_via_tibrv_native(lib, service, network, daemon, prepared_messages, delay_ms):
+    c_void_p = ctypes.c_void_p
+    c_char_p = ctypes.c_char_p
+    c_int = ctypes.c_int
+    c_int32 = ctypes.c_int32
+    c_int64 = ctypes.c_int64
+    c_uint32 = ctypes.c_uint32
+    c_double = ctypes.c_double
+
+    lib.tibrv_Open.restype = c_int
+    lib.tibrv_Close.restype = c_int
+    lib.tibrvTransport_Create.argtypes = [ctypes.POINTER(c_uint32), c_char_p, c_char_p, c_char_p]
+    lib.tibrvTransport_Create.restype = c_int
+    lib.tibrvTransport_Destroy.argtypes = [c_uint32]
+    lib.tibrvTransport_Destroy.restype = c_int
+    lib.tibrvTransport_Send.argtypes = [c_uint32, c_void_p]
+    lib.tibrvTransport_Send.restype = c_int
+    lib.tibrvMsg_Create.argtypes = [ctypes.POINTER(c_void_p)]
+    lib.tibrvMsg_Create.restype = c_int
+    lib.tibrvMsg_Destroy.argtypes = [c_void_p]
+    lib.tibrvMsg_Destroy.restype = c_int
+    lib.tibrvMsg_SetSendSubject.argtypes = [c_void_p, c_char_p]
+    lib.tibrvMsg_SetSendSubject.restype = c_int
+
+    add_str = getattr(lib, "tibrvMsg_AddStringEx", None) or lib.tibrvMsg_AddString
+    add_i64 = getattr(lib, "tibrvMsg_AddI64Ex", None) or lib.tibrvMsg_AddI64
+    add_i32 = getattr(lib, "tibrvMsg_AddI32Ex", None) or lib.tibrvMsg_AddI32
+    add_f64 = getattr(lib, "tibrvMsg_AddF64Ex", None) or lib.tibrvMsg_AddF64
+    add_bool = getattr(lib, "tibrvMsg_AddBoolEx", None) or lib.tibrvMsg_AddBool
+    add_opaque = getattr(lib, "tibrvMsg_AddOpaqueEx", None) or lib.tibrvMsg_AddOpaque
+
+    def _status_text(code):
+        try:
+            fn = lib.tibrvStatus_GetText
+            fn.argtypes = [c_int]
+            fn.restype = c_char_p
+            raw = fn(code)
+            return raw.decode("utf-8", errors="replace") if raw else ("status=%d" % code)
+        except Exception:
+            return "status=%d" % code
+
+    rc = lib.tibrv_Open()
+    if rc != 0:
+        raise RuntimeError("tibrv_Open falhou: %s" % _status_text(rc))
+
+    transport = c_uint32(0)
+    try:
+        svc_b = service.encode("utf-8") if service else None
+        net_b = network.encode("utf-8") if network else None
+        dmn_b = daemon.encode("utf-8") if daemon else None
+        rc = lib.tibrvTransport_Create(ctypes.byref(transport), svc_b, net_b, dmn_b)
+        if rc != 0:
+            raise RuntimeError("tibrvTransport_Create falhou: %s" % _status_text(rc))
+
+        sent = 0
+        for item in prepared_messages:
+            msg = c_void_p(0)
+            rc = lib.tibrvMsg_Create(ctypes.byref(msg))
+            if rc != 0:
+                raise RuntimeError("tibrvMsg_Create falhou: %s" % _status_text(rc))
+            try:
+                rc = lib.tibrvMsg_SetSendSubject(msg, item["subject"].encode("utf-8"))
+                if rc != 0:
+                    raise RuntimeError("tibrvMsg_SetSendSubject falhou: %s" % _status_text(rc))
+
+                for tag_name, tag_info in item["tags"].items():
+                    fname = str(tag_name).encode("utf-8")
+                    ttype = str(tag_info.get("type") or "STRING").strip().upper()
+                    tval = tag_info.get("value", "")
+
+                    if ttype in ("LONG", "I64"):
+                        num = int(str(tval).strip() or "0")
+                        rc = add_i64(msg, fname, c_int64(num), 0) if add_i64.__name__.endswith("Ex") else add_i64(msg, fname, c_int64(num))
+                    elif ttype in ("INT", "I32", "INTEGER"):
+                        num = int(str(tval).strip() or "0")
+                        rc = add_i32(msg, fname, c_int32(num), 0) if add_i32.__name__.endswith("Ex") else add_i32(msg, fname, c_int32(num))
+                    elif ttype in ("DOUBLE", "F64", "FLOAT"):
+                        num = float(str(tval).strip() or "0")
+                        rc = add_f64(msg, fname, c_double(num), 0) if add_f64.__name__.endswith("Ex") else add_f64(msg, fname, c_double(num))
+                    elif ttype in ("BOOL", "BOOLEAN"):
+                        bval = 1 if str(tval).strip().lower() in ("true", "1", "y", "yes", "s") else 0
+                        rc = add_bool(msg, fname, c_int(bval), 0) if add_bool.__name__.endswith("Ex") else add_bool(msg, fname, c_int(bval))
+                    elif ttype in ("OPAQUE", "BYTES"):
+                        raw_b = str(tval).encode("utf-8")
+                        rc = add_opaque(msg, fname, raw_b, c_uint32(len(raw_b)), 0) if add_opaque.__name__.endswith("Ex") else add_opaque(msg, fname, raw_b, c_uint32(len(raw_b)))
+                    else:
+                        raw_s = str(tval).encode("utf-8")
+                        rc = add_str(msg, fname, raw_s, 0) if add_str.__name__.endswith("Ex") else add_str(msg, fname, raw_s)
+
+                    if rc != 0:
+                        raise RuntimeError("Erro ao adicionar tag %s (%s): %s" % (tag_name, ttype, _status_text(rc)))
+
+                rc = lib.tibrvTransport_Send(transport, msg)
+                if rc != 0:
+                    raise RuntimeError("tibrvTransport_Send falhou no subject '%s': %s" % (item["subject"], _status_text(rc)))
+                sent += 1
+            finally:
+                lib.tibrvMsg_Destroy(msg)
+
+            if delay_ms > 0:
+                time.sleep(delay_ms / 1000.0)
+        return sent
+    finally:
+        if transport.value:
+            lib.tibrvTransport_Destroy(transport)
+        lib.tibrv_Close()
+
+
+def execute_tibco_send(body):
+    config_raw = body.get("configJson")
+    if not config_raw:
+        return 400, {"httpCode": 400, "message": "configJson é obrigatório.", "timestamp": now_iso()}
+    try:
+        config_obj = json.loads(config_raw) if isinstance(config_raw, str) else config_raw
+    except Exception:
+        return 400, {"httpCode": 400, "message": "configJson inválido.", "timestamp": now_iso()}
+
+    csv_content = body.get("csvContent")
+    csv_path = str(body.get("csvPath") or "").strip()
+    if not csv_content and csv_path:
+        if not os.path.isfile(csv_path):
+            return 400, {"httpCode": 400, "message": "Arquivo CSV de massa não encontrado: " + csv_path, "timestamp": now_iso()}
+        with open(csv_path, "r", encoding="utf-8", errors="replace") as fh:
+            csv_content = fh.read()
+
+    if not csv_content or not str(csv_content).strip():
+        return 400, {"httpCode": 400, "message": "Informe csvPath ou csvContent com a massa de dados (subject;mensagem).", "timestamp": now_iso()}
+
+    csv_rows = _parse_tibco_csv(str(csv_content))
+    if not csv_rows:
+        return 400, {"httpCode": 400, "message": "Nenhuma linha válida (subject;mensagem) encontrada no CSV.", "timestamp": now_iso()}
+
+    props = body.get("propertiesMap") if isinstance(body.get("propertiesMap"), dict) else {}
+    tibco_cfg = config_obj.get("tibcoConfig") if isinstance(config_obj.get("tibcoConfig"), dict) else {}
+
+    def _resolve_conn(field_name):
+        override = str(body.get(field_name) or "").strip()
+        if override:
+            return props.get(override, override)
+        raw_val = str(tibco_cfg.get(field_name) or "").strip()
+        return str(props.get(raw_val, raw_val))
+
+    daemon = _resolve_conn("daemon")
+    network = _resolve_conn("network")
+    service = _resolve_conn("service")
+
+    messages_tpl = config_obj.get("messages") or []
+    if not isinstance(messages_tpl, list) or not messages_tpl:
+        return 400, {"httpCode": 400, "message": "Template JSON não possui o bloco 'messages'.", "timestamp": now_iso()}
+
+    base_date = str(body.get("baseDate") or "").strip() or datetime.datetime.now().strftime("%Y%m%d")
+    dt_fmt = str(body.get("datetimeFormat") or "").strip() or "%Y%m%d%H%M%S"
+    fix_pipe_to_soh = True if body.get("fixPipeToSoh") is None else bool(body.get("fixPipeToSoh"))
+    dry_run = bool(body.get("dryRun"))
+    delay_ms = max(0, int(body.get("delayMs") or 0))
+    tibrv_lib_path = str(body.get("tibrvLibPath") or "").strip()
+
+    seq_counters = {}
+    prepared = []
+    counter = 0
+
+    for row in csv_rows:
+        for msg_tpl in messages_tpl:
+            tags_list = msg_tpl.get("tags") or []
+            if not isinstance(tags_list, list):
+                continue
+            for tag_group in tags_list:
+                if not isinstance(tag_group, dict):
+                    continue
+                counter += 1
+                now_dt = datetime.datetime.now()
+                ctx = {
+                    "date": base_date,
+                    "datetime": now_dt.strftime(dt_fmt),
+                    "milliseconds": str(int(time.time() * 1000)),
+                    "counter": str(counter),
+                    "seq_counters": seq_counters,
+                    "msg_seq_cache": {},
+                    "message": "",
+                }
+                # Resolve placeholders inside CSV message first
+                resolved_csv_msg = _resolve_tibco_placeholders(row["message"], ctx)
+                ctx["message"] = resolved_csv_msg
+
+                resolved_tags = {}
+                for tag_id, tag_spec in tag_group.items():
+                    if not isinstance(tag_spec, dict):
+                        continue
+                    ttype = str(tag_spec.get("type") or "STRING").strip().upper()
+                    tval = _resolve_tibco_placeholders(tag_spec.get("value", ""), ctx)
+                    if ttype == "FIX" and fix_pipe_to_soh:
+                        tval = tval.replace("|", "\x01")
+                    resolved_tags[str(tag_id)] = {"type": ttype, "value": tval}
+
+                prepared.append({
+                    "line": row["line"],
+                    "subject": row["subject"],
+                    "tags": resolved_tags,
+                })
+
+    if dry_run:
+        preview = []
+        for item in prepared[:50]:
+            safe_tags = {}
+            for k, v in item["tags"].items():
+                safe_tags[k] = {"type": v["type"], "value": str(v["value"]).replace("\x01", "|")}
+            preview.append({"line": item["line"], "subject": item["subject"], "tags": safe_tags})
+        return 200, {
+            "success": True,
+            "dryRun": True,
+            "sentCount": len(prepared),
+            "failedCount": 0,
+            "libraryLoaded": None,
+            "resolvedConfig": {"daemon": daemon, "network": network, "service": service},
+            "preview": preview,
+            "message": "[DRY-RUN] %d mensagem(ns) preparada(s) com sucesso (nenhum envio real realizado)." % len(prepared),
+        }
+
+    try:
+        lib, loaded_path = _load_tibrv_library(tibrv_lib_path)
+        sent = _send_via_tibrv_native(lib, service, network, daemon, prepared, delay_ms)
+        return 200, {
+            "success": True,
+            "dryRun": False,
+            "sentCount": sent,
+            "failedCount": 0,
+            "libraryLoaded": loaded_path,
+            "resolvedConfig": {"daemon": daemon, "network": network, "service": service},
+            "message": "%d mensagem(ns) enviada(s) via TIBCO Rendezvous com sucesso." % sent,
+        }
+    except Exception as exc:
+        return 400, {
+            "httpCode": 400,
+            "message": "Falha ao enviar via TIBCO Rendezvous: %s" % exc,
+            "timestamp": now_iso(),
+        }
+
+
 manager = ScriptManager()
 
 
@@ -641,6 +983,11 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/v1/files/action":
             code, res = execute_file_action(body)
+            self._send_json(code, res)
+            return
+
+        if path == "/api/v1/tibco/send":
+            code, res = execute_tibco_send(body)
             self._send_json(code, res)
             return
 

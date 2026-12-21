@@ -16,6 +16,7 @@ import {
   GripVertical,
   Play,
   Plus,
+  Radio,
   RefreshCw,
   Save,
   Sliders,
@@ -36,20 +37,23 @@ import {
   deleteWorkflow,
   executeAgentFileAction,
   executeAgentScript,
+  executeAgentTibcoSend,
   executeWorkflowHttpRequest,
   FileActionType,
   finishWorkflowExecution,
   getAgentApis,
   getAgentScriptStatus,
+  getTibcoTemplates,
   getWorkflows,
   resolveAgentBaseUrl,
   startWorkflowExecution,
+  TibcoTemplateDto,
   updateWorkflow,
   WorkflowDto,
   WorkflowExecutionStatus,
 } from '../api/client';
 
-type NodeKind = 'log' | 'script' | 'http' | 'file' | 'if';
+type NodeKind = 'log' | 'script' | 'http' | 'file' | 'if' | 'tibco';
 type LogMode = 'append' | 'overwrite';
 type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 type ScriptShell = 'auto' | 'bash' | 'powershell' | 'cmd';
@@ -145,7 +149,25 @@ interface IfNodeData extends BaseNodeData {
   selectedAgentId?: string;
 }
 
-type FlowNodeData = LogNodeData | ScriptNodeData | HttpNodeData | FileNodeData | IfNodeData;
+interface TibcoNodeData extends BaseNodeData {
+  kind: 'tibco';
+  selectedAgentId: string;
+  templateId: string;
+  csvSource: 'path' | 'content';
+  csvPath: string;
+  csvContent: string;
+  daemon?: string;
+  network?: string;
+  service?: string;
+  tibrvLibPath?: string;
+  baseDate?: string;
+  delayMs?: number;
+  fixPipeToSoh?: boolean;
+  dryRun?: boolean;
+  outputVariableName?: string;
+}
+
+type FlowNodeData = LogNodeData | ScriptNodeData | HttpNodeData | FileNodeData | IfNodeData | TibcoNodeData;
 
 interface FlowEdge {
   id: string;
@@ -463,6 +485,7 @@ export function FlowSection() {
 
   // Agents & execution state
   const [agents, setAgents] = useState<AgentApiDto[]>([]);
+  const [tibcoTemplates, setTibcoTemplates] = useState<TibcoTemplateDto[]>([]);
   const [savingWorkflow, setSavingWorkflow] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
   const [editorError, setEditorError] = useState<string | null>(null);
@@ -498,9 +521,19 @@ export function FlowSection() {
     }
   };
 
+  const loadTibcoTemplates = async () => {
+    try {
+      const list = await getTibcoTemplates();
+      setTibcoTemplates(list);
+    } catch {
+      // handled when executing
+    }
+  };
+
   useEffect(() => {
     loadWorkflows();
     loadAgents();
+    loadTibcoTemplates();
   }, []);
 
   const openNewWorkflowEditor = () => {
@@ -740,6 +773,28 @@ export function FlowSection() {
                 overwrite: true,
                 outputVariableName: '',
               }
+            : kind === 'tibco'
+              ? {
+                  id,
+                  kind: 'tibco',
+                  label: 'TIBCO Rendezvous',
+                  x,
+                  y,
+                  selectedAgentId: agents[0]?.id ?? '',
+                  templateId: tibcoTemplates[0]?.id ?? '',
+                  csvSource: 'path',
+                  csvPath: '',
+                  csvContent: 'subject;mensagem\n',
+                  daemon: '',
+                  network: '',
+                  service: '',
+                  tibrvLibPath: '',
+                  baseDate: '',
+                  delayMs: 0,
+                  fixPipeToSoh: true,
+                  dryRun: false,
+                  outputVariableName: '',
+                }
             : kind === 'if'
               ? {
                   id,
@@ -796,6 +851,7 @@ export function FlowSection() {
       | Partial<HttpNodeData>
       | Partial<FileNodeData>
       | Partial<IfNodeData>
+      | Partial<TibcoNodeData>
   ) => {
     setNodes((prev) =>
       prev.map((n) => (n.id === id ? ({ ...n, ...patch } as FlowNodeData) : n))
@@ -881,7 +937,7 @@ export function FlowSection() {
     e.preventDefault();
     setIsDragOverCanvas(false);
     const kind = (e.dataTransfer.getData(DND_MIME) || e.dataTransfer.getData('text/plain')) as NodeKind;
-    if (kind === 'log' || kind === 'script' || kind === 'http' || kind === 'file' || kind === 'if') {
+    if (kind === 'log' || kind === 'script' || kind === 'http' || kind === 'file' || kind === 'if' || kind === 'tibco') {
       const coords = getStageCoords(e.clientX, e.clientY);
       addNodeAt(kind, Math.max(16, coords.x - NODE_WIDTH / 2), Math.max(16, coords.y - NODE_HEIGHT / 2));
     }
@@ -1038,6 +1094,7 @@ export function FlowSection() {
         n.kind === 'http' ||
         n.kind === 'file' ||
         n.kind === 'if' ||
+        n.kind === 'tibco' ||
         (n.kind === 'log' && Boolean(n.message?.trim()))
     );
     if (!hasRunnableWork) {
@@ -1066,6 +1123,30 @@ export function FlowSection() {
             setEditorError('Informe o caminho do arquivo/pasta na condição de arquivo do nó "IF".');
             return;
           }
+        }
+      }
+      if (node.kind === 'tibco') {
+        const agent = agents.find((a) => a.id === node.selectedAgentId);
+        if (!agent) {
+          setSelectedNodeId(node.id);
+          setEditorError('Selecione uma API Agente ativa no nó "TIBCO Rendezvous".');
+          return;
+        }
+        const tpl = tibcoTemplates.find((t) => t.id === node.templateId);
+        if (!tpl) {
+          setSelectedNodeId(node.id);
+          setEditorError('Selecione um Template TIBCO salvo no nó "TIBCO Rendezvous" (cadastre no menu Templates TIBCO).');
+          return;
+        }
+        if (node.csvSource === 'path' && !node.csvPath.trim()) {
+          setSelectedNodeId(node.id);
+          setEditorError('Informe o caminho do arquivo CSV de massa no nó "TIBCO Rendezvous".');
+          return;
+        }
+        if (node.csvSource === 'content' && !node.csvContent.trim()) {
+          setSelectedNodeId(node.id);
+          setEditorError('Informe ou carregue o conteúdo CSV de massa no nó "TIBCO Rendezvous".');
+          return;
         }
       }
       if (node.kind === 'file') {
@@ -1376,7 +1457,31 @@ export function FlowSection() {
           continue;
         }
 
-        if (node.kind === 'file') {
+        if (node.kind === 'tibco') {
+        const agent = agents.find((a) => a.id === node.selectedAgentId);
+        if (!agent) {
+          setSelectedNodeId(node.id);
+          setEditorError('Selecione uma API Agente ativa no nó "TIBCO Rendezvous".');
+          return;
+        }
+        const tpl = tibcoTemplates.find((t) => t.id === node.templateId);
+        if (!tpl) {
+          setSelectedNodeId(node.id);
+          setEditorError('Selecione um Template TIBCO salvo no nó "TIBCO Rendezvous" (cadastre no menu Templates TIBCO).');
+          return;
+        }
+        if (node.csvSource === 'path' && !node.csvPath.trim()) {
+          setSelectedNodeId(node.id);
+          setEditorError('Informe o caminho do arquivo CSV de massa no nó "TIBCO Rendezvous".');
+          return;
+        }
+        if (node.csvSource === 'content' && !node.csvContent.trim()) {
+          setSelectedNodeId(node.id);
+          setEditorError('Informe ou carregue o conteúdo CSV de massa no nó "TIBCO Rendezvous".');
+          return;
+        }
+      }
+      if (node.kind === 'file') {
           const agent = agents.find((a) => a.id === node.selectedAgentId)!;
           const baseUrl = resolveAgentBaseUrl(agent);
           const resolvedPath = substituteVariables(node.path.trim(), runtimeVars);
@@ -1527,6 +1632,70 @@ export function FlowSection() {
               .map(([k, val]) => `${k}=${val.length > 80 ? `${val.slice(0, 80)}...` : val}`)
               .join(', ')}\n`;
           }
+          setConsoleLog(accumulatedOutput);
+          setNodeStates((prev) => ({ ...prev, [node.id]: 'succeeded' }));
+          activateOutgoing(node.id);
+          continue;
+        }
+
+        if (node.kind === 'tibco') {
+          const agent = agents.find((a) => a.id === node.selectedAgentId)!;
+          const tpl = tibcoTemplates.find((t) => t.id === node.templateId)!;
+          const baseUrl = resolveAgentBaseUrl(agent);
+
+          const resolvedConfigJson = substituteVariables(tpl.configJson, runtimeVars);
+          const resolvedCsvPath =
+            node.csvSource === 'path' ? substituteVariables(node.csvPath.trim(), runtimeVars) : undefined;
+          const resolvedCsvContent =
+            node.csvSource === 'content' ? substituteVariables(node.csvContent, runtimeVars) : undefined;
+          const resolvedDaemon = node.daemon?.trim() ? substituteVariables(node.daemon.trim(), runtimeVars) : undefined;
+          const resolvedNetwork = node.network?.trim() ? substituteVariables(node.network.trim(), runtimeVars) : undefined;
+          const resolvedService = node.service?.trim() ? substituteVariables(node.service.trim(), runtimeVars) : undefined;
+          const resolvedLibPath = node.tibrvLibPath?.trim()
+            ? substituteVariables(node.tibrvLibPath.trim(), runtimeVars)
+            : undefined;
+          const resolvedBaseDate = node.baseDate?.trim()
+            ? substituteVariables(node.baseDate.trim(), runtimeVars)
+            : undefined;
+
+          accumulatedOutput += `\n[TIBCO RV • ${node.label}] Template "${tpl.name}" em ${agent.name}${node.dryRun ? ' (DRY-RUN)' : ''}...\n`;
+          setConsoleLog(accumulatedOutput);
+
+          const res = await executeAgentTibcoSend(baseUrl, {
+            configJson: resolvedConfigJson,
+            csvPath: resolvedCsvPath,
+            csvContent: resolvedCsvContent,
+            daemon: resolvedDaemon,
+            network: resolvedNetwork,
+            service: resolvedService,
+            tibrvLibPath: resolvedLibPath,
+            baseDate: resolvedBaseDate,
+            delayMs: node.delayMs || 0,
+            fixPipeToSoh: node.fixPipeToSoh !== false,
+            dryRun: Boolean(node.dryRun),
+          });
+
+          accumulatedOutput += `→ ${res.message}\n`;
+          if (res.libraryLoaded) {
+            accumulatedOutput += `→ Biblioteca carregada: ${res.libraryLoaded}\n`;
+          }
+          accumulatedOutput += `→ Config resolvida: daemon=${res.resolvedConfig.daemon || '(padrão)'} | network=${res.resolvedConfig.network || '(padrão)'} | service=${res.resolvedConfig.service || '(padrão)'}\n`;
+          if (res.dryRun && res.preview && res.preview.length > 0) {
+            accumulatedOutput += `→ Preview (${res.preview.length} msg):\n${JSON.stringify(res.preview.slice(0, 5), null, 2)}\n`;
+          }
+
+          const targetVar = node.outputVariableName?.trim();
+          if (targetVar) {
+            const val = JSON.stringify({
+              sentCount: res.sentCount,
+              dryRun: res.dryRun,
+              message: res.message,
+            });
+            runtimeVars[targetVar] = val;
+            setCapturedOutputs((prev) => ({ ...prev, [targetVar]: val }));
+            accumulatedOutput += `[Variável Atualizada] ${targetVar}=${val}\n`;
+          }
+
           setConsoleLog(accumulatedOutput);
           setNodeStates((prev) => ({ ...prev, [node.id]: 'succeeded' }));
           activateOutgoing(node.id);
@@ -2020,6 +2189,31 @@ export function FlowSection() {
               <div
                 className="flow-palette-item"
                 draggable={!running}
+                onDragStart={(e) => handlePaletteDragStart(e, 'tibco')}
+              >
+                <GripVertical size={15} color="#94a3b8" />
+                <div className="flow-node-icon flow-node-icon--tibco">
+                  <Radio size={15} />
+                </div>
+                <div className="flow-palette-item-info">
+                  <div className="flow-palette-item-title">TIBCO Rendezvous</div>
+                  <div className="flow-palette-item-desc">Mensageria CSV + Template</div>
+                </div>
+                <button
+                  type="button"
+                  className="sei-btn sei-btn-secondary sei-btn-sm"
+                  style={{ padding: '4px 6px' }}
+                  onClick={() => addNodeAt('tibco', 260 + nodes.length * 40, 240 + nodes.length * 30)}
+                  disabled={running}
+                  title="Adicionar nó TIBCO Rendezvous"
+                >
+                  <Plus size={13} />
+                </button>
+              </div>
+
+              <div
+                className="flow-palette-item"
+                draggable={!running}
                 onDragStart={(e) => handlePaletteDragStart(e, 'if')}
               >
                 <GripVertical size={15} color="#94a3b8" />
@@ -2328,6 +2522,8 @@ export function FlowSection() {
                                   ? 'flow-node-icon--http'
                                   : node.kind === 'file'
                                     ? 'flow-node-icon--file'
+                                    : node.kind === 'tibco'
+                                      ? 'flow-node-icon--tibco'
                                     : node.kind === 'if'
                                       ? 'flow-node-icon--if'
                                       : 'flow-node-icon--script'
@@ -2339,6 +2535,8 @@ export function FlowSection() {
                               <Globe size={16} />
                             ) : node.kind === 'file' ? (
                               <FolderOpen size={16} />
+                            ) : node.kind === 'tibco' ? (
+                              <Radio size={16} />
                             ) : node.kind === 'if' ? (
                               <GitBranch size={16} />
                             ) : (
@@ -2354,6 +2552,10 @@ export function FlowSection() {
                                   ? `HTTP ${node.method}`
                                   : node.kind === 'file'
                                     ? FILE_ACTION_LABELS[node.action]
+                                    : node.kind === 'tibco'
+                                      ? node.dryRun
+                                        ? 'TIBCO RV (Dry-Run)'
+                                        : 'TIBCO Rendezvous'
                                     : node.kind === 'if'
                                       ? 'Condição (IF)'
                                       : `Script (${node.shell || 'auto'})`}
@@ -2400,6 +2602,16 @@ export function FlowSection() {
                               <span>
                                 {node.outputVariableName ? `→ ${node.outputVariableName}` : node.action}
                               </span>
+                            </div>
+                          </>
+                        ) : node.kind === 'tibco' ? (
+                          <>
+                            <div className="flow-node-preview">
+                              {tibcoTemplates.find((t) => t.id === node.templateId)?.name || '(selecione template)'}
+                            </div>
+                            <div className="flow-node-meta">
+                              <span>{agent ? agent.name : 'Sem agente'}</span>
+                              <span>{node.csvSource === 'path' ? 'CSV (servidor)' : 'CSV (conteúdo)'}</span>
                             </div>
                           </>
                         ) : node.kind === 'if' ? (
@@ -2787,6 +2999,8 @@ export function FlowSection() {
                             ? 'Nó: Chamar API'
                             : selectedNode.kind === 'file'
                               ? 'Nó: Arquivo'
+                              : selectedNode.kind === 'tibco'
+                                ? 'Nó: TIBCO Rendezvous'
                               : selectedNode.kind === 'if'
                                 ? 'Nó: IF (Condição)'
                                 : 'Nó: Executar Script'
@@ -2901,6 +3115,227 @@ export function FlowSection() {
                                   ))}
                               </div>
                             )}
+                          </div>
+                        </>
+                      ) : selectedNode.kind === 'tibco' ? (
+                        <>
+                          <div className="sei-field">
+                            <label htmlFor="node-tibco-agent">Agente (onde está o TIBCO RV)</label>
+                            <select
+                              id="node-tibco-agent"
+                              className="sei-select"
+                              value={selectedNode.selectedAgentId}
+                              onChange={(e) => updateNode(selectedNode.id, { selectedAgentId: e.target.value })}
+                            >
+                              <option value="">Selecione um agente...</option>
+                              {agents.map((a) => (
+                                <option key={a.id} value={a.id}>
+                                  {a.name} ({a.url}{a.port ? `:${a.port}` : ''})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div className="sei-field">
+                            <label htmlFor="node-tibco-template">Template de Mensagem TIBCO</label>
+                            <select
+                              id="node-tibco-template"
+                              className="sei-select"
+                              value={selectedNode.templateId}
+                              onChange={(e) => updateNode(selectedNode.id, { templateId: e.target.value })}
+                            >
+                              <option value="">Selecione um template salvo...</option>
+                              {tibcoTemplates.map((t) => (
+                                <option key={t.id} value={t.id}>
+                                  {t.name}
+                                </option>
+                              ))}
+                            </select>
+                            {tibcoTemplates.length === 0 && (
+                              <div style={{ fontSize: 11.5, color: '#b45309', marginTop: 4 }}>
+                                Cadastre seus templates JSON no menu "Templates TIBCO".
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="sei-field">
+                            <label htmlFor="node-tibco-csv-source">Origem da Massa (CSV subject;mensagem)</label>
+                            <select
+                              id="node-tibco-csv-source"
+                              className="sei-select"
+                              value={selectedNode.csvSource}
+                              onChange={(e) =>
+                                updateNode(selectedNode.id, { csvSource: e.target.value as 'path' | 'content' })
+                              }
+                            >
+                              <option value="path">Caminho no servidor do agente</option>
+                              <option value="content">Upload / Conteúdo CSV direto</option>
+                            </select>
+                          </div>
+
+                          {selectedNode.csvSource === 'path' ? (
+                            <div className="sei-field">
+                              <label htmlFor="node-tibco-csv-path">Caminho do CSV no servidor</label>
+                              <input
+                                id="node-tibco-csv-path"
+                                className="sei-input"
+                                type="text"
+                                value={selectedNode.csvPath}
+                                onChange={(e) => updateNode(selectedNode.id, { csvPath: e.target.value })}
+                                placeholder="/apps/massa/bgiMediaPondVwap.csv"
+                              />
+                            </div>
+                          ) : (
+                            <div className="sei-field">
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                                <label htmlFor="node-tibco-csv-content" style={{ margin: 0 }}>
+                                  Conteúdo CSV (subject;mensagem)
+                                </label>
+                                <label className="sei-btn sei-btn-secondary sei-btn-sm" style={{ cursor: 'pointer', margin: 0, padding: '2px 8px' }}>
+                                  <Upload size={12} />
+                                  Carregar .csv
+                                  <input
+                                    type="file"
+                                    accept=".csv,.txt"
+                                    style={{ display: 'none' }}
+                                    onChange={(e) => {
+                                      const f = e.target.files?.[0];
+                                      if (!f) return;
+                                      const r = new FileReader();
+                                      r.onload = () =>
+                                        updateNode(selectedNode.id, { csvContent: String(r.result || '') });
+                                      r.readAsText(f, 'utf-8');
+                                      e.target.value = '';
+                                    }}
+                                  />
+                                </label>
+                              </div>
+                              <textarea
+                                id="node-tibco-csv-content"
+                                className="sei-textarea"
+                                rows={5}
+                                style={{ fontFamily: 'monospace', fontSize: 11.5 }}
+                                value={selectedNode.csvContent}
+                                onChange={(e) => updateNode(selectedNode.id, { csvContent: e.target.value })}
+                                placeholder={'subject;mensagem\nV2.GPS...;8=FIXT.1.1|...'}
+                              />
+                            </div>
+                          )}
+
+                          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                            <div className="sei-field">
+                              <label htmlFor="node-tibco-daemon">Daemon (opcional)</label>
+                              <input
+                                id="node-tibco-daemon"
+                                className="sei-input"
+                                type="text"
+                                value={selectedNode.daemon || ''}
+                                onChange={(e) => updateNode(selectedNode.id, { daemon: e.target.value })}
+                                placeholder="tcp:10.x.x.x:7500"
+                              />
+                            </div>
+                            <div className="sei-field">
+                              <label htmlFor="node-tibco-service">Service (opcional)</label>
+                              <input
+                                id="node-tibco-service"
+                                className="sei-input"
+                                type="text"
+                                value={selectedNode.service || ''}
+                                onChange={(e) => updateNode(selectedNode.id, { service: e.target.value })}
+                                placeholder="7500"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="sei-field">
+                            <label htmlFor="node-tibco-network">Network (opcional)</label>
+                            <input
+                              id="node-tibco-network"
+                              className="sei-input"
+                              type="text"
+                              value={selectedNode.network || ''}
+                              onChange={(e) => updateNode(selectedNode.id, { network: e.target.value })}
+                              placeholder="Opcional (sobrescreve o JSON)"
+                            />
+                          </div>
+
+                          <div className="sei-field">
+                            <label htmlFor="node-tibco-lib">Caminho lib/pasta TIBCO no agente (opcional)</label>
+                            <input
+                              id="node-tibco-lib"
+                              className="sei-input"
+                              type="text"
+                              value={selectedNode.tibrvLibPath || ''}
+                              onChange={(e) => updateNode(selectedNode.id, { tibrvLibPath: e.target.value })}
+                              placeholder="Usa TIBRV_LIB_PATH do agente se vazio"
+                            />
+                          </div>
+
+                          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                            <div className="sei-field">
+                              <label htmlFor="node-tibco-date">@DATE@ (opcional)</label>
+                              <input
+                                id="node-tibco-date"
+                                className="sei-input"
+                                type="text"
+                                value={selectedNode.baseDate || ''}
+                                onChange={(e) => updateNode(selectedNode.id, { baseDate: e.target.value })}
+                                placeholder="YYYYMMDD (hoje)"
+                              />
+                            </div>
+                            <div className="sei-field">
+                              <label htmlFor="node-tibco-delay">Delay (ms)</label>
+                              <input
+                                id="node-tibco-delay"
+                                className="sei-input"
+                                type="number"
+                                min={0}
+                                value={selectedNode.delayMs ?? 0}
+                                onChange={(e) =>
+                                  updateNode(selectedNode.id, { delayMs: Number(e.target.value) || 0 })
+                                }
+                              />
+                            </div>
+                          </div>
+
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12.5 }}>
+                            <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                              <input
+                                type="checkbox"
+                                checked={selectedNode.fixPipeToSoh !== false}
+                                onChange={(e) => updateNode(selectedNode.id, { fixPipeToSoh: e.target.checked })}
+                              />
+                              Converter <code>|</code> para SOH (<code>\x01</code>) em tags FIX
+                            </label>
+                            <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                              <input
+                                type="checkbox"
+                                checked={Boolean(selectedNode.dryRun)}
+                                onChange={(e) => updateNode(selectedNode.id, { dryRun: e.target.checked })}
+                              />
+                              Modo Simulação (Dry-Run — não envia para o TIBCO)
+                            </label>
+                          </div>
+
+                          <div className="sei-field">
+                            <label htmlFor="node-tibco-outvar">Salvar resultado na variável (opcional)</label>
+                            <select
+                              id="node-tibco-outvar"
+                              className="sei-select"
+                              value={selectedNode.outputVariableName || ''}
+                              onChange={(e) =>
+                                updateNode(selectedNode.id, { outputVariableName: e.target.value })
+                              }
+                            >
+                              <option value="">Não salvar em variável</option>
+                              {variables
+                                .filter((v) => v.name.trim())
+                                .map((v) => (
+                                  <option key={v.id} value={v.name.trim()}>
+                                    {v.name.trim()} ({v.scope} • {v.valueType})
+                                  </option>
+                                ))}
+                            </select>
                           </div>
                         </>
                       ) : selectedNode.kind === 'http' ? (
