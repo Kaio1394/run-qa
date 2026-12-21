@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title Run-QA Backend Python (FastAPI + SQLite)
+title Run-QA Backend Python 3.6+ Stdlib + SQLite
 
 cd /d "%~dp0backend-python"
 
@@ -11,29 +11,12 @@ set JWT_ISSUER=run-qa-api
 set APP_CORS_ORIGINS=http://localhost:5191
 set APP_REGISTRATION_ENABLED=false
 
-if not exist ".venv\Scripts\python.exe" (
-    echo Criando ambiente virtual Python .venv...
-    python -m venv .venv
-    if errorlevel 1 (
-        echo Falha ao criar .venv. Verifique se o Python esta no PATH.
-        pause
-        exit /b 1
-    )
-    echo Instalando dependencias...
-    call .venv\Scripts\pip.exe install -r requirements.txt
-    if errorlevel 1 (
-        echo Falha ao instalar dependencias.
-        pause
-        exit /b 1
-    )
-)
-
 echo ==========================================
-echo  Iniciando Run-QA Backend Python (porta %APP_PORT%)
-echo  Banco: SQLite (backend-python\data\run_qa_db.sqlite)
-echo  Swagger: http://localhost:%APP_PORT%/docs
+echo  Iniciando Run-QA Backend Python - Zero Dependencias
+echo  Porta : %APP_PORT%
+echo  Banco : SQLite - backend-python\data\run_qa_db.sqlite
 echo ==========================================
 
-call .venv\Scripts\uvicorn.exe app.main:app --host 0.0.0.0 --port %APP_PORT%
+python server.py
 
 pause
