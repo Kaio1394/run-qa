@@ -10,7 +10,7 @@ set JWT_ISSUER=run-qa-api
 set AGENT_SCRIPT_SHELL=auto
 
 if not exist ".venv\Scripts\python.exe" (
-    echo Criando ambiente virtual Python (.venv)...
+    echo Criando ambiente virtual Python .venv...
     python -m venv .venv
     if errorlevel 1 (
         echo Falha ao criar .venv. Verifique se o Python esta no PATH.
