@@ -66,6 +66,9 @@ const TRANSLATIONS: Record<Language, Record<string, string>> = {
     'node.assert.title': 'Assert',
     'node.assert.desc': 'Validação de QA (Pass / Fail)',
     'node.assert.type': 'Validação (Assert)',
+    'node.try_catch.title': 'Try / Catch',
+    'node.try_catch.desc': 'Tratamento de erro (Try / Catch)',
+    'node.try_catch.type': 'Tratamento de Erro',
 
     // Inspector headers
     'inspector.none': 'Nenhum nó selecionado',
@@ -134,6 +137,9 @@ const TRANSLATIONS: Record<Language, Record<string, string>> = {
     'node.assert.title': 'Assert',
     'node.assert.desc': 'QA Assertion (Pass / Fail)',
     'node.assert.type': 'Assertion (Assert)',
+    'node.try_catch.title': 'Try / Catch',
+    'node.try_catch.desc': 'Error Handling (Try / Catch)',
+    'node.try_catch.type': 'Error Handling',
 
     // Inspector headers
     'inspector.none': 'No node selected',
@@ -152,6 +158,7 @@ const DEFAULT_LABELS_BY_KIND: Record<string, string[]> = {
   tibco: ['TIBCO Rendezvous'],
   if: ['IF (Condição)', 'IF (Condition)'],
   assert: ['Assert'],
+  try_catch: ['Try / Catch'],
 };
 
 interface I18nContextValue {

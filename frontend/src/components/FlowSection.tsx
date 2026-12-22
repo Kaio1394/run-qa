@@ -22,6 +22,7 @@ import {
   Radio,
   RefreshCw,
   Save,
+  ShieldAlert,
   ShieldCheck,
   Sliders,
   Square,
@@ -61,7 +62,7 @@ import {
   WorkflowExecutionStatus,
 } from '../api/client';
 
-type NodeKind = 'log' | 'script' | 'http' | 'file' | 'if' | 'tibco' | 'db' | 'assert';
+type NodeKind = 'log' | 'script' | 'http' | 'file' | 'if' | 'tibco' | 'db' | 'assert' | 'try_catch';
 type LogMode = 'append' | 'overwrite';
 type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 type ScriptShell = 'auto' | 'bash' | 'powershell' | 'cmd';
@@ -195,6 +196,13 @@ interface AssertNodeData extends BaseNodeData {
   outputVariableName?: string;
 }
 
+interface TryCatchNodeData extends BaseNodeData {
+  kind: 'try_catch';
+  errorVariableName?: string;
+  failedNodeVariableName?: string;
+  failExecutionOnCatch?: boolean;
+}
+
 type FlowNodeData =
   | LogNodeData
   | ScriptNodeData
@@ -203,7 +211,8 @@ type FlowNodeData =
   | IfNodeData
   | TibcoNodeData
   | DbNodeData
-  | AssertNodeData;
+  | AssertNodeData
+  | TryCatchNodeData;
 
 interface FlowEdge {
   id: string;
@@ -840,6 +849,17 @@ export function FlowSection() {
                 overwrite: true,
                 outputVariableName: '',
               }
+            : kind === 'try_catch'
+              ? {
+                  id,
+                  kind: 'try_catch',
+                  label: t('node.try_catch.title'),
+                  x,
+                  y,
+                  errorVariableName: '',
+                  failedNodeVariableName: '',
+                  failExecutionOnCatch: false,
+                }
             : kind === 'assert'
               ? {
                   id,
@@ -956,6 +976,7 @@ export function FlowSection() {
       | Partial<TibcoNodeData>
       | Partial<DbNodeData>
       | Partial<AssertNodeData>
+      | Partial<TryCatchNodeData>
   ) => {
     setNodes((prev) =>
       prev.map((n) => (n.id === id ? ({ ...n, ...patch } as FlowNodeData) : n))
@@ -1049,7 +1070,8 @@ export function FlowSection() {
       kind === 'if' ||
       kind === 'tibco' ||
       kind === 'db' ||
-      kind === 'assert'
+      kind === 'assert' ||
+      kind === 'try_catch'
     ) {
       const coords = getStageCoords(e.clientX, e.clientY);
       addNodeAt(kind, Math.max(16, coords.x - NODE_WIDTH / 2), Math.max(16, coords.y - NODE_HEIGHT / 2));
@@ -1211,6 +1233,7 @@ export function FlowSection() {
           n.kind === 'tibco' ||
           n.kind === 'db' ||
           n.kind === 'assert' ||
+          n.kind === 'try_catch' ||
           (n.kind === 'log' && Boolean(n.message?.trim())))
     );
     if (!hasRunnableWork) {
@@ -1329,7 +1352,7 @@ export function FlowSection() {
 
     const ordered = topologicalOrder(nodes, edges);
     const incomingLogByNode = new Map<string, { logPath: string; logMode: LogMode }>();
-    const hasIfNode = nodes.some((n) => n.kind === 'if');
+    const hasBranchingNode = nodes.some((n) => n.kind === 'if' || n.kind === 'try_catch');
     const incomingCount = new Map<string, number>();
     for (const n of nodes) incomingCount.set(n.id, 0);
     for (const e of edges) {
@@ -1338,7 +1361,7 @@ export function FlowSection() {
       }
     }
     const activeNodeIds = new Set<string>(
-      hasIfNode
+      hasBranchingNode
         ? nodes.filter((n) => (incomingCount.get(n.id) ?? 0) === 0).map((n) => n.id)
         : nodes.map((n) => n.id)
     );
@@ -1349,6 +1372,24 @@ export function FlowSection() {
         activeNodeIds.add(e.target);
       }
     };
+
+    const collectReachable = (startIds: string[]): Set<string> => {
+      const seen = new Set<string>();
+      const queue = [...startIds];
+      while (queue.length > 0) {
+        const cur = queue.shift()!;
+        if (seen.has(cur)) continue;
+        seen.add(cur);
+        for (const e of edges) {
+          if (e.source === cur && !seen.has(e.target)) {
+            queue.push(e.target);
+          }
+        }
+      }
+      return seen;
+    };
+
+    const tryOwnerByNode = new Map<string, TryCatchNodeData>();
 
     // Prepare runtime variables (Internal + Input defaults + Output fallbacks)
     const runtimeVars: Record<string, string> = {};
@@ -1399,16 +1440,63 @@ export function FlowSection() {
       // Non-blocking if audit endpoint is unreachable
     }
 
+    const handleNodeFailure = (failedNode: FlowNodeData, errMsg: string): boolean => {
+      setNodeStates((prev) => ({ ...prev, [failedNode.id]: 'failed' }));
+      const ownerTry = tryOwnerByNode.get(failedNode.id);
+      if (ownerTry) {
+        accumulatedOutput += `\n[Try / Catch • ${ownerTry.label}] Erro capturado em "${failedNode.label}": ${errMsg}\n→ Desviando execução para o ramo Catch...\n`;
+        const updatedErrVars: Record<string, string> = {};
+        const errVar = ownerTry.errorVariableName?.trim();
+        if (errVar) {
+          updatedErrVars[errVar] = errMsg;
+        }
+        const nodeVar = ownerTry.failedNodeVariableName?.trim();
+        if (nodeVar) {
+          updatedErrVars[nodeVar] = failedNode.label;
+        }
+        if (Object.keys(updatedErrVars).length > 0) {
+          Object.assign(runtimeVars, updatedErrVars);
+          setCapturedOutputs((prev) => ({ ...prev, ...updatedErrVars }));
+          accumulatedOutput += `[Variáveis de Erro] ${Object.entries(updatedErrVars)
+            .map(([k, val]) => `${k}=${val.length > 100 ? `${val.slice(0, 100)}...` : val}`)
+            .join(', ')}\n`;
+        }
+        // Cancel remaining nodes inside this Try branch
+        for (const [nid, owner] of tryOwnerByNode.entries()) {
+          if (owner.id === ownerTry.id) {
+            activeNodeIds.delete(nid);
+          }
+        }
+        if (ownerTry.failExecutionOnCatch) {
+          finalAuditStatus = 'FAILED';
+          finalAuditError = errMsg;
+        }
+        activateOutgoing(ownerTry.id, 'false');
+        setConsoleLog(accumulatedOutput);
+        return true;
+      }
+
+      finalAuditStatus = 'FAILED';
+      finalAuditError = errMsg;
+      setEditorError(errMsg);
+      accumulatedOutput += `\n[ERRO • ${failedNode.label}] ${errMsg}\n`;
+      setConsoleLog(accumulatedOutput);
+      return false;
+    };
+
+    const visitedNodes = new Set<string>();
     try {
-      for (const node of ordered) {
+      while (true) {
         if (cancelRequestedRef.current) {
           finalAuditStatus = 'CANCELLED';
           break;
         }
 
-        if (!activeNodeIds.has(node.id)) {
-          continue;
+        const node = ordered.find((n) => activeNodeIds.has(n.id) && !visitedNodes.has(n.id));
+        if (!node) {
+          break;
         }
+        visitedNodes.add(node.id);
 
         if (node.disabled) {
           accumulatedOutput += `\n[Comentado • ${node.label}] Nó desativado — pulando e seguindo para o próximo nó.\n`;
@@ -1418,6 +1506,28 @@ export function FlowSection() {
         }
 
         setNodeStates((prev) => ({ ...prev, [node.id]: 'running' }));
+
+        try {
+        if (node.kind === 'try_catch') {
+          const tryStarts = edges
+            .filter((e) => e.source === node.id && (e.sourceHandle ?? 'default') === 'true')
+            .map((e) => e.target);
+          const catchStarts = edges
+            .filter((e) => e.source === node.id && (e.sourceHandle ?? 'default') === 'false')
+            .map((e) => e.target);
+          const catchScope = collectReachable(catchStarts);
+          const tryScope = collectReachable(tryStarts);
+          for (const nid of tryScope) {
+            if (!catchScope.has(nid)) {
+              tryOwnerByNode.set(nid, node);
+            }
+          }
+          accumulatedOutput += `\n[Try / Catch • ${node.label}] Iniciando bloco Try (${tryStarts.length} saída(s) Try, ${catchStarts.length} saída(s) Catch)...\n`;
+          setConsoleLog(accumulatedOutput);
+          setNodeStates((prev) => ({ ...prev, [node.id]: 'succeeded' }));
+          activateOutgoing(node.id, 'true');
+          continue;
+        }
 
         if (node.kind === 'assert') {
           const rules = node.conditions && node.conditions.length > 0 ? node.conditions : [];
@@ -1568,10 +1678,8 @@ export function FlowSection() {
             if (node.stopOnFail !== false) {
               accumulatedOutput += `→ [ASSERT FAILED] ${customMsg}\n`;
               setConsoleLog(accumulatedOutput);
-              setNodeStates((prev) => ({ ...prev, [node.id]: 'failed' }));
-              finalAuditStatus = 'FAILED';
-              finalAuditError = customMsg;
-              setEditorError(customMsg);
+              const caught = handleNodeFailure(node, customMsg);
+              if (caught) continue;
               break;
             } else {
               accumulatedOutput += `→ [ASSERT SOFT FAIL] ${customMsg} (continuando fluxo)\n`;
@@ -2192,12 +2300,21 @@ export function FlowSection() {
         if (finished.status === 'SUCCEEDED') {
           setNodeStates((prev) => ({ ...prev, [node.id]: 'succeeded' }));
           activateOutgoing(node.id);
-        } else {
+        } else if (finished.status === 'CANCELLED') {
           setNodeStates((prev) => ({ ...prev, [node.id]: 'failed' }));
-          finalAuditStatus = finished.status === 'CANCELLED' ? 'CANCELLED' : 'FAILED';
-          finalAuditError = `Fluxo interrompido em "${node.label}" (${finished.status}).`;
+          finalAuditStatus = 'CANCELLED';
+          finalAuditError = `Fluxo cancelado em "${node.label}".`;
           setEditorError(finalAuditError);
           break;
+        } else {
+          const errMsg = `Fluxo interrompido em "${node.label}" (${finished.status}, exit=${finished.exitCode ?? '-'}).`;
+          const caught = handleNodeFailure(node, errMsg);
+          if (!caught) break;
+        }
+        } catch (nodeErr) {
+          const msg = nodeErr instanceof Error ? nodeErr.message : 'Erro ao executar nó.';
+          const caught = handleNodeFailure(node, msg);
+          if (!caught) break;
         }
       }
     } catch (err) {
@@ -2657,6 +2774,31 @@ export function FlowSection() {
               <div
                 className="flow-palette-item"
                 draggable={!running}
+                onDragStart={(e) => handlePaletteDragStart(e, 'try_catch')}
+              >
+                <GripVertical size={15} color="#94a3b8" />
+                <div className="flow-node-icon flow-node-icon--try_catch">
+                  <ShieldAlert size={15} />
+                </div>
+                <div className="flow-palette-item-info">
+                  <div className="flow-palette-item-title">{t('node.try_catch.title')}</div>
+                  <div className="flow-palette-item-desc">{t('node.try_catch.desc')}</div>
+                </div>
+                <button
+                  type="button"
+                  className="sei-btn sei-btn-secondary sei-btn-sm"
+                  style={{ padding: '4px 6px' }}
+                  onClick={() => addNodeAt('try_catch', 240 + nodes.length * 40, 200 + nodes.length * 30)}
+                  disabled={running}
+                  title={t('node.try_catch.title')}
+                >
+                  <Plus size={13} />
+                </button>
+              </div>
+
+              <div
+                className="flow-palette-item"
+                draggable={!running}
                 onDragStart={(e) => handlePaletteDragStart(e, 'if')}
               >
                 <GripVertical size={15} color="#94a3b8" />
@@ -2920,20 +3062,32 @@ export function FlowSection() {
                       />
 
                       {/* Porta(s) de Saída (Direita) */}
-                      {node.kind === 'if' ? (
+                      {node.kind === 'if' || node.kind === 'try_catch' ? (
                         <>
-                          <span className="flow-port-tag flow-port-tag--true">Sim</span>
+                          <span className="flow-port-tag flow-port-tag--true">
+                            {node.kind === 'try_catch' ? 'Try' : 'Sim'}
+                          </span>
                           <button
                             type="button"
                             className="flow-port flow-port--true"
-                            title="Saída VERDADEIRO (Sim): arraste até o próximo nó"
+                            title={
+                              node.kind === 'try_catch'
+                                ? 'Saída TRY (fluxo protegido): arraste até o próximo nó'
+                                : 'Saída VERDADEIRO (Sim): arraste até o próximo nó'
+                            }
                             onPointerDown={(e) => handleOutputPortPointerDown(e, node.id, 'true')}
                           />
-                          <span className="flow-port-tag flow-port-tag--false">Não</span>
+                          <span className="flow-port-tag flow-port-tag--false">
+                            {node.kind === 'try_catch' ? 'Catch' : 'Não'}
+                          </span>
                           <button
                             type="button"
                             className="flow-port flow-port--false"
-                            title="Saída FALSO (Não): arraste até o próximo nó"
+                            title={
+                              node.kind === 'try_catch'
+                                ? 'Saída CATCH (tratamento de erro): arraste até o nó de erro'
+                                : 'Saída FALSO (Não): arraste até o próximo nó'
+                            }
                             onPointerDown={(e) => handleOutputPortPointerDown(e, node.id, 'false')}
                           />
                         </>
@@ -2971,6 +3125,8 @@ export function FlowSection() {
                                   ? 'flow-node-icon--http'
                                   : node.kind === 'file'
                                     ? 'flow-node-icon--file'
+                                    : node.kind === 'try_catch'
+                                      ? 'flow-node-icon--try_catch'
                                     : node.kind === 'assert'
                                       ? 'flow-node-icon--assert'
                                     : node.kind === 'db'
@@ -2988,6 +3144,8 @@ export function FlowSection() {
                               <Globe size={16} />
                             ) : node.kind === 'file' ? (
                               <FolderOpen size={16} />
+                            ) : node.kind === 'try_catch' ? (
+                              <ShieldAlert size={16} />
                             ) : node.kind === 'assert' ? (
                               <ShieldCheck size={16} />
                             ) : node.kind === 'db' ? (
@@ -3026,6 +3184,8 @@ export function FlowSection() {
                                   ? `${t('node.http.type')} ${node.method}`
                                   : node.kind === 'file'
                                     ? FILE_ACTION_LABELS[node.action]
+                                    : node.kind === 'try_catch'
+                                      ? t('node.try_catch.type')
                                     : node.kind === 'assert'
                                       ? t('node.assert.type')
                                     : node.kind === 'db'
@@ -3080,6 +3240,18 @@ export function FlowSection() {
                               <span>
                                 {node.outputVariableName ? `→ ${node.outputVariableName}` : node.action}
                               </span>
+                            </div>
+                          </>
+                        ) : node.kind === 'try_catch' ? (
+                          <>
+                            <div className="flow-node-preview">
+                              Try (verde) • Catch (vermelho)
+                            </div>
+                            <div className="flow-node-meta">
+                              <span>
+                                {node.errorVariableName ? `erro → ${node.errorVariableName}` : 'Sem var. erro'}
+                              </span>
+                              <span>{node.failExecutionOnCatch ? 'Falha após Catch' : 'Trata erro'}</span>
                             </div>
                           </>
                         ) : node.kind === 'assert' ? (
@@ -3613,6 +3785,66 @@ export function FlowSection() {
                               </div>
                             )}
                           </div>
+                        </>
+                      ) : selectedNode.kind === 'try_catch' ? (
+                        <>
+                          <div className="sei-alert sei-alert-info" style={{ fontSize: 12 }}>
+                            Ligue a saída verde <strong>Try</strong> nos nós que deseja proteger e a saída vermelha{' '}
+                            <strong>Catch</strong> nos nós que devem rodar caso algum nó do Try falhe.
+                          </div>
+
+                          <div className="sei-field">
+                            <label htmlFor="node-tc-errvar">Variável para Mensagem de Erro (opcional)</label>
+                            <select
+                              id="node-tc-errvar"
+                              className="sei-select"
+                              value={selectedNode.errorVariableName || ''}
+                              onChange={(e) =>
+                                updateNode(selectedNode.id, { errorVariableName: e.target.value })
+                              }
+                            >
+                              <option value="">Não salvar mensagem de erro</option>
+                              {variables
+                                .filter((v) => v.name.trim())
+                                .map((v) => (
+                                  <option key={v.id} value={v.name.trim()}>
+                                    {v.name.trim()} ({v.scope} • {v.valueType})
+                                  </option>
+                                ))}
+                            </select>
+                          </div>
+
+                          <div className="sei-field">
+                            <label htmlFor="node-tc-nodevar">Variável para Nome do Nó que Falhou (opcional)</label>
+                            <select
+                              id="node-tc-nodevar"
+                              className="sei-select"
+                              value={selectedNode.failedNodeVariableName || ''}
+                              onChange={(e) =>
+                                updateNode(selectedNode.id, { failedNodeVariableName: e.target.value })
+                              }
+                            >
+                              <option value="">Não salvar nome do nó</option>
+                              {variables
+                                .filter((v) => v.name.trim())
+                                .map((v) => (
+                                  <option key={v.id} value={v.name.trim()}>
+                                    {v.name.trim()} ({v.scope} • {v.valueType})
+                                  </option>
+                                ))}
+                            </select>
+                          </div>
+
+                          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
+                            <input
+                              type="checkbox"
+                              checked={Boolean(selectedNode.failExecutionOnCatch)}
+                              onChange={(e) =>
+                                updateNode(selectedNode.id, { failExecutionOnCatch: e.target.checked })
+                              }
+                            />
+                            Marcar execução como FAILED no histórico mesmo após executar o Catch
+                          </label>
                         </>
                       ) : selectedNode.kind === 'assert' ? (
                         <>
