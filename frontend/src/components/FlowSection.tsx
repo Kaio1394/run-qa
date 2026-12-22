@@ -1,7 +1,9 @@
 import { ChangeEvent, DragEvent, MouseEvent, PointerEvent, useEffect, useRef, useState, WheelEvent } from 'react';
 import {
   AlertCircle,
+  ArrowDown,
   ArrowLeft,
+  ArrowUp,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -18,6 +20,7 @@ import {
   GitBranch,
   Globe,
   GripVertical,
+  List,
   Play,
   Plus,
   Radio,
@@ -473,6 +476,12 @@ export function FlowSection() {
 
   // Editor modal/fullscreen state
   const [editorOpen, setEditorOpen] = useState(false);
+  const [editorViewMode, setEditorViewMode] = useState<'flowchart' | 'list'>('flowchart');
+  const [collapsedBlocks, setCollapsedBlocks] = useState<Record<string, boolean>>({});
+  const [branchInsertPicker, setBranchInsertPicker] = useState<{
+    sourceId: string;
+    handle: EdgeSourceHandle;
+  } | null>(null);
   const [currentWorkflowId, setCurrentWorkflowId] = useState<string | null>(null);
   const [workflowName, setWorkflowName] = useState('');
   const [nodes, setNodes] = useState<FlowNodeData[]>([]);
@@ -818,7 +827,12 @@ export function FlowSection() {
     }
   };
 
-  const addNodeAt = (kind: NodeKind, x: number, y: number) => {
+  const addNodeAt = (
+    kind: NodeKind,
+    x: number,
+    y: number,
+    connectFrom?: { sourceId: string; handle: EdgeSourceHandle }
+  ) => {
     const id = createId();
     const newNode: FlowNodeData =
       kind === 'log'
@@ -975,9 +989,120 @@ export function FlowSection() {
                 };
 
     setNodes((prev) => [...prev, newNode]);
+    if (connectFrom) {
+      setEdges((prev) => [
+        ...prev,
+        {
+          id: createId(),
+          source: connectFrom.sourceId,
+          target: id,
+          sourceHandle: connectFrom.handle,
+        },
+      ]);
+    } else if (editorViewMode === 'list' && nodes.length > 0) {
+      // In List mode, auto-connect to the currently selected non-branching node (or last non-branching leaf)
+      const selected = nodes.find((n) => n.id === selectedNodeId);
+      const hasOutgoing = (nid: string) => edges.some((e) => e.source === nid);
+      const fallbackLeaf =
+        selected && selected.kind !== 'if' && selected.kind !== 'try_catch' && !hasOutgoing(selected.id)
+          ? selected
+          : [...nodes]
+              .reverse()
+              .find((n) => n.kind !== 'if' && n.kind !== 'try_catch' && !hasOutgoing(n.id));
+      if (fallbackLeaf) {
+        setEdges((prev) => [
+          ...prev,
+          { id: createId(), source: fallbackLeaf.id, target: id, sourceHandle: 'default' },
+        ]);
+      }
+    }
     setSelectedNodeId(id);
     setInspectorTab('node');
     setEditorError(null);
+  };
+
+  const moveSequentialNode = (nodeId: string, direction: 'up' | 'down') => {
+    const incoming = edges.filter((e) => e.target === nodeId);
+    const outgoing = edges.filter((e) => e.source === nodeId);
+
+    if (direction === 'up') {
+      // Swap nodeId with its single linear predecessor
+      if (incoming.length !== 1) return;
+      const prevEdge = incoming[0];
+      if ((prevEdge.sourceHandle ?? 'default') !== 'default') return;
+      const prevId = prevEdge.source;
+      const prevNode = nodes.find((n) => n.id === prevId);
+      if (!prevNode || prevNode.kind === 'if' || prevNode.kind === 'try_catch') return;
+      const prevOut = edges.filter((e) => e.source === prevId);
+      if (prevOut.length !== 1) return;
+
+      const curNode = nodes.find((n) => n.id === nodeId);
+      if (!curNode || curNode.kind === 'if' || curNode.kind === 'try_catch') return;
+
+      setEdges((prev) =>
+        prev.map((e) => {
+          if (e.id === prevEdge.id) {
+            return { ...e, source: nodeId, target: prevId };
+          }
+          if (e.target === prevId) {
+            return { ...e, target: nodeId };
+          }
+          if (e.source === nodeId) {
+            return { ...e, source: prevId };
+          }
+          return e;
+        })
+      );
+      setNodes((prev) =>
+        prev.map((n) => {
+          if (n.id === nodeId) return { ...n, x: prevNode.x, y: prevNode.y };
+          if (n.id === prevId) return { ...n, x: curNode.x, y: curNode.y };
+          return n;
+        })
+      );
+    } else {
+      // Swap nodeId with its single linear successor
+      if (outgoing.length !== 1) return;
+      const nextEdge = outgoing[0];
+      if ((nextEdge.sourceHandle ?? 'default') !== 'default') return;
+      const nextId = nextEdge.target;
+      const curNode = nodes.find((n) => n.id === nodeId);
+      const nextNode = nodes.find((n) => n.id === nextId);
+      if (
+        !curNode ||
+        !nextNode ||
+        curNode.kind === 'if' ||
+        curNode.kind === 'try_catch' ||
+        nextNode.kind === 'if' ||
+        nextNode.kind === 'try_catch'
+      ) {
+        return;
+      }
+      const nextIn = edges.filter((e) => e.target === nextId);
+      if (nextIn.length !== 1) return;
+
+      setEdges((prev) =>
+        prev.map((e) => {
+          if (e.id === nextEdge.id) {
+            return { ...e, source: nextId, target: nodeId };
+          }
+          if (e.target === nodeId) {
+            return { ...e, target: nextId };
+          }
+          if (e.source === nextId) {
+            return { ...e, source: nodeId };
+          }
+          return e;
+        })
+      );
+      setNodes((prev) =>
+        prev.map((n) => {
+          if (n.id === nodeId) return { ...n, x: nextNode.x, y: nextNode.y };
+          if (n.id === nextId) return { ...n, x: curNode.x, y: curNode.y };
+          return n;
+        })
+      );
+    }
   };
 
   const removeNode = (id: string) => {
@@ -2615,6 +2740,59 @@ export function FlowSection() {
             </div>
 
             <div className="flow-editor-topbar-right">
+              <div
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  background: 'rgba(255,255,255,0.14)',
+                  borderRadius: 6,
+                  padding: 2,
+                  gap: 2,
+                  marginRight: 4,
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setEditorViewMode('flowchart')}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    border: 'none',
+                    borderRadius: 4,
+                    padding: '4px 10px',
+                    fontSize: 12,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    background: editorViewMode === 'flowchart' ? '#ffffff' : 'transparent',
+                    color: editorViewMode === 'flowchart' ? '#003366' : '#ffffff',
+                  }}
+                >
+                  <Workflow size={13} />
+                  {t('flow.view.flowchart')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditorViewMode('list')}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    border: 'none',
+                    borderRadius: 4,
+                    padding: '4px 10px',
+                    fontSize: 12,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    background: editorViewMode === 'list' ? '#ffffff' : 'transparent',
+                    color: editorViewMode === 'list' ? '#003366' : '#ffffff',
+                  }}
+                >
+                  <List size={13} />
+                  {t('flow.view.list')}
+                </button>
+              </div>
+
               <button
                 type="button"
                 className="sei-btn sei-btn-ghost-light sei-btn-sm"
@@ -2947,7 +3125,387 @@ export function FlowSection() {
               </div>
             </aside>
 
-            {/* Canvas Livre Grande (com Zoom no Scroll e Pan livre com Click do Scroll / Ctrl+Arrastar) */}
+            {/* Canvas Livre Grande OU Visão em Lista (estilo Automation Anywhere) */}
+            {editorViewMode === 'list' ? (
+              <div
+                className="flow-list-viewport"
+                onDragOver={(e) => {
+                  e.preventDefault();
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const kind = (e.dataTransfer.getData(DND_MIME) || e.dataTransfer.getData('text/plain')) as NodeKind;
+                  if (
+                    kind === 'log' ||
+                    kind === 'script' ||
+                    kind === 'http' ||
+                    kind === 'file' ||
+                    kind === 'if' ||
+                    kind === 'tibco' ||
+                    kind === 'db' ||
+                    kind === 'assert' ||
+                    kind === 'try_catch' ||
+                    kind === 'subflow'
+                  ) {
+                    addNodeAt(kind, 120 + nodes.length * 280, 140);
+                  }
+                }}
+                onClick={() => {
+                  setSelectedNodeId(null);
+                  setBranchInsertPicker(null);
+                }}
+              >
+                <div className="flow-list-container">
+                  {nodes.length === 0 ? (
+                    <div
+                      style={{
+                        textAlign: 'center',
+                        padding: '48px 20px',
+                        color: '#64748b',
+                        border: '2px dashed #cbd5e1',
+                        borderRadius: 10,
+                        background: '#ffffff',
+                      }}
+                    >
+                      <List size={34} color="#94a3b8" style={{ marginBottom: 8 }} />
+                      <div style={{ fontWeight: 700, fontSize: 15, color: '#334155', marginBottom: 4 }}>
+                        Nenhum passo adicionado
+                      </div>
+                      <div style={{ fontSize: 13 }}>
+                        Clique em <strong>+</strong> ou arraste um nó do menu esquerdo para montar a lista sequencial.
+                      </div>
+                    </div>
+                  ) : (() => {
+                    const rendered = new Set<string>();
+                    let stepCounter = 0;
+
+                    const getNodeSummary = (n: FlowNodeData): string => {
+                      if (n.kind === 'log') return n.logPath || '(sem caminho)';
+                      if (n.kind === 'script') return n.script.split('\n')[0] || '(sem comando)';
+                      if (n.kind === 'http') return `${n.method} ${n.url || '(sem URL)'}`;
+                      if (n.kind === 'file') return `${FILE_ACTION_LABELS[n.action]} • ${n.path || '(sem caminho)'}`;
+                      if (n.kind === 'db') {
+                        const c = dbConnections.find((d) => d.id === n.connectionId);
+                        return `${c ? c.name : 'Sem conexão'} • ${(n.query || '').split('\n')[0]}`;
+                      }
+                      if (n.kind === 'tibco') {
+                        const tpl = tibcoTemplates.find((tp) => tp.id === n.templateId);
+                        return tpl ? tpl.name : '(selecione template)';
+                      }
+                      if (n.kind === 'subflow') {
+                        const wf = savedWorkflows.find((w) => w.id === n.targetWorkflowId);
+                        return wf ? wf.name : '(selecione fluxo)';
+                      }
+                      if (n.kind === 'assert') {
+                        return `${n.conditions.length} asserção(ões) (${n.combinator ?? 'AND'})`;
+                      }
+                      if (n.kind === 'if') {
+                        const rules = getIfConditions(n);
+                        return rules.length > 1
+                          ? `${rules.length} condições (${n.combinator ?? 'AND'})`
+                          : `${IF_CONDITION_LABELS[rules[0].conditionType]} (${rules[0].leftValue || '...'})`;
+                      }
+                      if (n.kind === 'try_catch') {
+                        return n.errorVariableName ? `erro → ${n.errorVariableName}` : 'Bloco protegido Try / Catch';
+                      }
+                      return '';
+                    };
+
+                    const getNodeIcon = (n: FlowNodeData) => {
+                      if (n.kind === 'log') return <FileText size={14} />;
+                      if (n.kind === 'http') return <Globe size={14} />;
+                      if (n.kind === 'file') return <FolderOpen size={14} />;
+                      if (n.kind === 'subflow') return <Workflow size={14} />;
+                      if (n.kind === 'try_catch') return <ShieldAlert size={14} />;
+                      if (n.kind === 'assert') return <ShieldCheck size={14} />;
+                      if (n.kind === 'db') return <Database size={14} />;
+                      if (n.kind === 'tibco') return <Radio size={14} />;
+                      if (n.kind === 'if') return <GitBranch size={14} />;
+                      return <Terminal size={14} />;
+                    };
+
+                    const quickKinds: Array<{ kind: NodeKind; label: string }> = [
+                      { kind: 'script', label: t('node.script.title') },
+                      { kind: 'db', label: t('node.db.title') },
+                      { kind: 'tibco', label: t('node.tibco.title') },
+                      { kind: 'http', label: t('node.http.title') },
+                      { kind: 'file', label: t('node.file.title') },
+                      { kind: 'log', label: t('node.log.title') },
+                      { kind: 'subflow', label: t('node.subflow.title') },
+                      { kind: 'assert', label: t('node.assert.title') },
+                      { kind: 'try_catch', label: t('node.try_catch.title') },
+                      { kind: 'if', label: t('node.if.title') },
+                    ];
+
+                    const renderBranchSection = (
+                      parentNode: FlowNodeData,
+                      handle: 'true' | 'false',
+                      label: string
+                    ) => {
+                      const branchKey = `${parentNode.id}:${handle}`;
+                      const isCollapsed = Boolean(collapsedBlocks[branchKey]);
+                      const starts = edges
+                        .filter((e) => e.source === parentNode.id && (e.sourceHandle ?? 'default') === handle)
+                        .map((e) => nodeMap.get(e.target))
+                        .filter((x): x is FlowNodeData => Boolean(x));
+                      const pickerOpen =
+                        branchInsertPicker?.sourceId === parentNode.id && branchInsertPicker.handle === handle;
+
+                      return (
+                        <div
+                          key={branchKey}
+                          className={`flow-list-branch flow-list-branch--${handle}`}
+                        >
+                          <div className="flow-list-branch-header">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setCollapsedBlocks((prev) => ({ ...prev, [branchKey]: !prev[branchKey] }));
+                              }}
+                              style={{
+                                border: 'none',
+                                background: 'transparent',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 4,
+                                fontWeight: 700,
+                                fontSize: 11,
+                                color: handle === 'true' ? '#15803d' : '#b91c1c',
+                                cursor: 'pointer',
+                                padding: 0,
+                              }}
+                            >
+                              {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                              {label} ({starts.length})
+                            </button>
+                            {!running && (
+                              <button
+                                type="button"
+                                className="sei-btn sei-btn-secondary sei-btn-sm"
+                                style={{ padding: '1px 7px', fontSize: 11 }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setBranchInsertPicker(
+                                    pickerOpen ? null : { sourceId: parentNode.id, handle }
+                                  );
+                                }}
+                              >
+                                <Plus size={11} />
+                                Passo em {label}
+                              </button>
+                            )}
+                          </div>
+
+                          {pickerOpen && (
+                            <div
+                              style={{
+                                display: 'flex',
+                                flexWrap: 'wrap',
+                                gap: 4,
+                                padding: 8,
+                                background: '#ffffff',
+                                border: '1px solid #cbd5e1',
+                                borderRadius: 6,
+                              }}
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              {quickKinds.map((qk) => (
+                                <button
+                                  key={qk.kind}
+                                  type="button"
+                                  className="sei-btn sei-btn-secondary sei-btn-sm"
+                                  style={{ fontSize: 11, padding: '3px 7px' }}
+                                  onClick={() => {
+                                    addNodeAt(
+                                      qk.kind,
+                                      parentNode.x + 300,
+                                      parentNode.y + (handle === 'true' ? -70 : 120),
+                                      { sourceId: parentNode.id, handle }
+                                    );
+                                    setBranchInsertPicker(null);
+                                  }}
+                                >
+                                  + {qk.label}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+
+                          {!isCollapsed &&
+                            (starts.length === 0 ? (
+                              <div style={{ fontSize: 11.5, color: '#94a3b8', fontStyle: 'italic', paddingLeft: 4 }}>
+                                (vazio)
+                              </div>
+                            ) : (
+                              starts.map((child) => renderChain(child))
+                            ))}
+                        </div>
+                      );
+                    };
+
+                    const renderChain = (startNode: FlowNodeData): JSX.Element[] => {
+                      const items: JSX.Element[] = [];
+                      let cur: FlowNodeData | undefined = startNode;
+
+                      while (cur && !rendered.has(cur.id)) {
+                        rendered.add(cur.id);
+                        stepCounter += 1;
+                        const num = stepCounter;
+                        const n = cur;
+                        const state = nodeStates[n.id] ?? 'idle';
+                        const isBranching = n.kind === 'if' || n.kind === 'try_catch';
+
+                        items.push(
+                          <div key={n.id}>
+                            <div
+                              className={`flow-list-row ${selectedNodeId === n.id ? 'selected' : ''} ${
+                                state !== 'idle' ? state : ''
+                              } ${n.disabled ? 'commented' : ''}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedNodeId(n.id);
+                                setInspectorTab('node');
+                              }}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setSelectedNodeId(n.id);
+                                setContextMenu({ nodeId: n.id, x: e.clientX, y: e.clientY });
+                              }}
+                            >
+                              <span className="flow-list-step-num">{num}</span>
+                              <div className={`flow-node-icon flow-node-icon--${n.kind}`}>
+                                {getNodeIcon(n)}
+                              </div>
+                              <div style={{ flex: 1, minWidth: 0 }}>
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: 6,
+                                    fontWeight: 600,
+                                    fontSize: 13,
+                                    color: '#0f172a',
+                                  }}
+                                >
+                                  <span>{localizeNodeLabel(n.kind, n.label)}</span>
+                                  {n.disabled && (
+                                    <span
+                                      style={{
+                                        fontSize: 9.5,
+                                        fontWeight: 700,
+                                        background: '#e2e8f0',
+                                        color: '#475569',
+                                        padding: '1px 5px',
+                                        borderRadius: 4,
+                                      }}
+                                    >
+                                      {t('flow.badge.commented')}
+                                    </span>
+                                  )}
+                                </div>
+                                <div
+                                  style={{
+                                    fontSize: 11.5,
+                                    color: '#64748b',
+                                    whiteSpace: 'nowrap',
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                  }}
+                                >
+                                  {getNodeSummary(n)}
+                                </div>
+                              </div>
+
+                              {renderStatusIcon(state)}
+
+                              {!running && !isBranching && (
+                                <div
+                                  style={{ display: 'inline-flex', gap: 3 }}
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <button
+                                    type="button"
+                                    className="sei-btn sei-btn-secondary sei-btn-sm"
+                                    style={{ padding: '3px 5px' }}
+                                    title="Mover passo para cima"
+                                    onClick={() => moveSequentialNode(n.id, 'up')}
+                                  >
+                                    <ArrowUp size={12} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="sei-btn sei-btn-secondary sei-btn-sm"
+                                    style={{ padding: '3px 5px' }}
+                                    title="Mover passo para baixo"
+                                    onClick={() => moveSequentialNode(n.id, 'down')}
+                                  >
+                                    <ArrowDown size={12} />
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+
+                            {n.kind === 'if' && (
+                              <>
+                                {renderBranchSection(n, 'true', 'Sim')}
+                                {renderBranchSection(n, 'false', 'Não')}
+                              </>
+                            )}
+                            {n.kind === 'try_catch' && (
+                              <>
+                                {renderBranchSection(n, 'true', 'Try')}
+                                {renderBranchSection(n, 'false', 'Catch')}
+                              </>
+                            )}
+                          </div>
+                        );
+
+                        if (isBranching) {
+                          break;
+                        }
+
+                        const nextEdges = edges.filter(
+                          (e) => e.source === n.id && (e.sourceHandle ?? 'default') === 'default'
+                        );
+                        if (nextEdges.length === 1) {
+                          cur = nodeMap.get(nextEdges[0].target);
+                        } else {
+                          for (const ne of nextEdges) {
+                            const tgt = nodeMap.get(ne.target);
+                            if (tgt && !rendered.has(tgt.id)) {
+                              items.push(...renderChain(tgt));
+                            }
+                          }
+                          break;
+                        }
+                      }
+                      return items;
+                    };
+
+                    const incomingSet = new Set(edges.map((e) => e.target));
+                    const roots = nodes
+                      .filter((n) => !incomingSet.has(n.id))
+                      .sort((a, b) => a.y - b.y || a.x - b.x);
+
+                    const output: JSX.Element[] = [];
+                    for (const root of roots) {
+                      if (!rendered.has(root.id)) {
+                        output.push(...renderChain(root));
+                      }
+                    }
+                    // Render any remaining nodes (e.g. cycles) so nothing is ever hidden
+                    for (const leftover of nodes) {
+                      if (!rendered.has(leftover.id)) {
+                        output.push(...renderChain(leftover));
+                      }
+                    }
+                    return output;
+                  })()}
+                </div>
+              </div>
+            ) : (
             <div
               ref={viewportRef}
               className={`flow-canvas-viewport ${
@@ -3516,6 +4074,7 @@ export function FlowSection() {
                 </button>
               </div>
             </div>
+            )}
 
             {/* Inspector Lateral Direito (Abas: Nó | Variáveis) */}
             <aside className="flow-inspector">

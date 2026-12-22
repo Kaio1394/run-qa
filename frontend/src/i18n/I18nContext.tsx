@@ -40,6 +40,8 @@ const TRANSLATIONS: Record<Language, Record<string, string>> = {
     'flow.context.remove': 'Remover nó',
     'flow.badge.commented': 'COMENTADO',
     'flow.console.title': 'Console de Saída',
+    'flow.view.flowchart': 'Fluxograma',
+    'flow.view.list': 'Lista',
 
     // Node titles & descriptions
     'node.log.title': 'Log',
@@ -114,6 +116,8 @@ const TRANSLATIONS: Record<Language, Record<string, string>> = {
     'flow.context.remove': 'Remove node',
     'flow.badge.commented': 'DISABLED',
     'flow.console.title': 'Output Console',
+    'flow.view.flowchart': 'Flowchart',
+    'flow.view.list': 'List',
 
     // Node titles & descriptions
     'node.log.title': 'Log',
