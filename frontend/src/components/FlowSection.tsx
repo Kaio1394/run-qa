@@ -47,6 +47,7 @@ import {
   AgentApiDto,
   AgentScriptStatusDto,
   cancelAgentScript,
+  closeDbSession,
   createWorkflow,
   DbConnectionDto,
   deleteWorkflow,
@@ -807,6 +808,7 @@ export function FlowSection() {
   const [lastExecution, setLastExecution] = useState<AgentScriptStatusDto | null>(null);
 
   const activeRunRef = useRef<{ agentUrl: string; executionId: string } | null>(null);
+  const activeDbSessionKeyRef = useRef<string | null>(null);
   const cancelRequestedRef = useRef(false);
 
   const loadWorkflows = async () => {
@@ -1736,6 +1738,9 @@ export function FlowSection() {
 
     cancelRequestedRef.current = false;
     activeRunRef.current = null;
+    const dbSessionKey = createId();
+    activeDbSessionKeyRef.current = dbSessionKey;
+    let usedDbSession = false;
     setRunning(true);
     setConsoleExpanded(true);
     setNodeStates({});
@@ -2665,11 +2670,13 @@ export function FlowSection() {
           accumulatedOutput += `→ Query: ${resolvedQuery.length > 300 ? `${resolvedQuery.slice(0, 300)}...` : resolvedQuery}\n`;
           setConsoleLog(accumulatedOutput);
 
+          usedDbSession = true;
           const res = await executeDbQuery({
             connectionId: conn.id,
             query: resolvedQuery,
             timeoutSeconds: node.timeoutSeconds || 30,
             maxRows: node.maxRows || 500,
+            sessionKey: dbSessionKey,
           });
 
           accumulatedOutput += `→ ${res.message}\n`;
@@ -2905,6 +2912,18 @@ export function FlowSection() {
       setEditorError(finalAuditError);
     } finally {
       activeRunRef.current = null;
+      activeDbSessionKeyRef.current = null;
+      if (usedDbSession) {
+        try {
+          const closedRes = await closeDbSession(dbSessionKey);
+          if (closedRes.closed > 0) {
+            accumulatedOutput += `\n[Banco de Dados] ${closedRes.closed} sessão(ões) encerrada(s) ao finalizar execução.\n`;
+            setConsoleLog(accumulatedOutput);
+          }
+        } catch {
+          // non-blocking
+        }
+      }
       setRunning(false);
       if (auditExecutionId) {
         finishWorkflowExecution(auditExecutionId, {
@@ -2919,6 +2938,10 @@ export function FlowSection() {
 
   const handleCancelFlow = async () => {
     cancelRequestedRef.current = true;
+    const dbKey = activeDbSessionKeyRef.current;
+    if (dbKey) {
+      closeDbSession(dbKey).catch(() => {});
+    }
     const current = activeRunRef.current;
     if (!current) return;
     try {

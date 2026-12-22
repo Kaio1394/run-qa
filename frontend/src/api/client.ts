@@ -698,9 +698,17 @@ export function executeDbQuery(payload: {
   query: string;
   timeoutSeconds?: number;
   maxRows?: number;
+  sessionKey?: string;
 }): Promise<DbQueryExecuteResponseDto> {
   return request<DbQueryExecuteResponseDto>('/api/v1/db-connections/execute', {
     method: 'POST',
     body: JSON.stringify(payload),
+  });
+}
+
+export function closeDbSession(sessionKey: string): Promise<{ closed: number }> {
+  return request<{ closed: number }>('/api/v1/db-connections/close-session', {
+    method: 'POST',
+    body: JSON.stringify({ sessionKey }),
   });
 }

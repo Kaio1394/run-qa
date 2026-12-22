@@ -21,6 +21,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
+import java.util.Map;
 
 @RestController
 @RequestMapping("/api/v1/db-connections")
@@ -61,5 +62,12 @@ public class DbConnectionController {
     @PostMapping("/execute")
     public ResponseEntity<DbQueryExecuteResponseDto> execute(@Valid @RequestBody DbQueryExecuteRequestDto dto) {
         return ResponseEntity.ok(service.executeQuery(dto));
+    }
+
+    @PostMapping("/close-session")
+    public ResponseEntity<Map<String, Object>> closeSession(@RequestBody(required = false) Map<String, String> body) {
+        String sessionKey = body != null ? body.get("sessionKey") : null;
+        int closed = service.closeSession(sessionKey);
+        return ResponseEntity.ok(Map.of("closed", closed));
     }
 }

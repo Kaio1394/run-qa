@@ -13,6 +13,7 @@ import br.com.lksystem.runqa.features.dbconnection.dto.DbQueryExecuteRequestDto;
 import br.com.lksystem.runqa.features.dbconnection.dto.DbQueryExecuteResponseDto;
 import br.com.lksystem.runqa.features.dbconnection.entity.DbConnectionEntity;
 import br.com.lksystem.runqa.features.dbconnection.repository.DbConnectionRepository;
+import jakarta.annotation.PreDestroy;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -29,6 +30,13 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 
 @Service
 public class DbConnectionServiceImpl implements DbConnectionService {
@@ -37,10 +45,110 @@ public class DbConnectionServiceImpl implements DbConnectionService {
             "ORACLE", "POSTGRESQL", "MYSQL", "SQLSERVER", "H2"
     );
 
+    private static final long SESSION_IDLE_TTL_MS = 5 * 60 * 1000L;
+
+    private static final class ManagedDbSession {
+        final String sessionKey;
+        final UUID connectionId;
+        final ReentrantLock lock = new ReentrantLock();
+        final AtomicLong lastUsedAt = new AtomicLong(System.currentTimeMillis());
+        Connection connection;
+
+        ManagedDbSession(String sessionKey, UUID connectionId, Connection connection) {
+            this.sessionKey = sessionKey;
+            this.connectionId = connectionId;
+            this.connection = connection;
+        }
+    }
+
     private final DbConnectionRepository repository;
+    private final ConcurrentHashMap<String, ManagedDbSession> activeSessions = new ConcurrentHashMap<>();
+    private final ScheduledExecutorService sessionReaper = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "run-qa-db-session-reaper");
+        t.setDaemon(true);
+        return t;
+    });
 
     public DbConnectionServiceImpl(DbConnectionRepository repository) {
         this.repository = repository;
+        this.sessionReaper.scheduleWithFixedDelay(this::evictIdleSessions, 60, 60, TimeUnit.SECONDS);
+    }
+
+    @PreDestroy
+    public void shutdownSessions() {
+        sessionReaper.shutdownNow();
+        for (String key : new ArrayList<>(activeSessions.keySet())) {
+            ManagedDbSession s = activeSessions.remove(key);
+            if (s != null) {
+                closeManagedSession(s);
+            }
+        }
+    }
+
+    private void evictIdleSessions() {
+        long now = System.currentTimeMillis();
+        for (Map.Entry<String, ManagedDbSession> entry : activeSessions.entrySet()) {
+            ManagedDbSession s = entry.getValue();
+            if (now - s.lastUsedAt.get() > SESSION_IDLE_TTL_MS && s.lock.tryLock()) {
+                try {
+                    if (now - s.lastUsedAt.get() > SESSION_IDLE_TTL_MS && activeSessions.remove(entry.getKey(), s)) {
+                        closeQuietly(s.connection);
+                    }
+                } finally {
+                    s.lock.unlock();
+                }
+            }
+        }
+    }
+
+    private void closeManagedSession(ManagedDbSession s) {
+        s.lock.lock();
+        try {
+            closeQuietly(s.connection);
+        } finally {
+            s.lock.unlock();
+        }
+    }
+
+    private void closeSessionsForConnection(UUID connectionId) {
+        if (connectionId == null) return;
+        for (Map.Entry<String, ManagedDbSession> entry : activeSessions.entrySet()) {
+            if (connectionId.equals(entry.getValue().connectionId)) {
+                ManagedDbSession removed = activeSessions.remove(entry.getKey());
+                if (removed != null) {
+                    closeManagedSession(removed);
+                }
+            }
+        }
+    }
+
+    private void closeQuietly(Connection conn) {
+        if (conn == null) return;
+        try {
+            if (!conn.isClosed()) {
+                conn.close();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    @Override
+    public int closeSession(String sessionKey) {
+        if (sessionKey == null || sessionKey.isBlank()) {
+            return 0;
+        }
+        String cleanKey = sessionKey.trim();
+        int closedCount = 0;
+        for (Map.Entry<String, ManagedDbSession> entry : activeSessions.entrySet()) {
+            if (cleanKey.equals(entry.getValue().sessionKey)) {
+                ManagedDbSession removed = activeSessions.remove(entry.getKey());
+                if (removed != null) {
+                    closeManagedSession(removed);
+                    closedCount++;
+                }
+            }
+        }
+        return closedCount;
     }
 
     @Override
@@ -120,7 +228,9 @@ public class DbConnectionServiceImpl implements DbConnectionService {
             entity.setActive(dto.active());
         }
 
-        return DbConnectionGetDto.fromEntity(repository.save(entity));
+        DbConnectionGetDto updated = DbConnectionGetDto.fromEntity(repository.save(entity));
+        closeSessionsForConnection(entity.getId());
+        return updated;
     }
 
     @Override
@@ -129,6 +239,7 @@ public class DbConnectionServiceImpl implements DbConnectionService {
         if (!repository.existsById(dto.id())) {
             throw new ResourceNotFoundException("Conexão de banco não encontrada.");
         }
+        closeSessionsForConnection(dto.id());
         repository.deleteById(dto.id());
     }
 
@@ -215,105 +326,150 @@ public class DbConnectionServiceImpl implements DbConnectionService {
         }
 
         long start = System.currentTimeMillis();
+        String sessionKey = normOpt(dto.sessionKey());
+
+        if (sessionKey != null) {
+            String mapKey = sessionKey + ":" + entity.getId();
+            ManagedDbSession session = activeSessions.computeIfAbsent(mapKey, k -> new ManagedDbSession(sessionKey, entity.getId(), null));
+            session.lock.lock();
+            try {
+                if (session.connection == null || session.connection.isClosed()) {
+                    session.connection = openConnection(resolvedUrl, entity.getUsername(), entity.getPassword(), Math.min(timeout, 15));
+                }
+                session.lastUsedAt.set(System.currentTimeMillis());
+                return executeStatementsOnConnection(session.connection, entity.getName(), statements, timeout, maxRows, start);
+            } catch (BusinessException bx) {
+                throw bx;
+            } catch (Exception ex) {
+                closeQuietly(session.connection);
+                session.connection = null;
+                activeSessions.remove(mapKey, session);
+                throw new BusinessException("Erro ao executar SQL em '" + entity.getName() + "': " + ex.getMessage());
+            } finally {
+                session.lastUsedAt.set(System.currentTimeMillis());
+                session.lock.unlock();
+            }
+        }
 
         try (Connection conn = openConnection(resolvedUrl, entity.getUsername(), entity.getPassword(), Math.min(timeout, 15))) {
-            boolean multiStatement = statements.size() > 1;
-            if (multiStatement) {
-                conn.setAutoCommit(false);
-            }
-
-            List<String> lastColumns = List.of();
-            List<Map<String, Object>> lastRows = List.of();
-            String lastQueryType = "UPDATE";
-            int totalAffected = 0;
-            int executedCount = 0;
-
-            try (Statement stmt = conn.createStatement()) {
-                stmt.setQueryTimeout(timeout);
-                stmt.setMaxRows(maxRows);
-
-                for (String sql : statements) {
-                    boolean hasResultSet = stmt.execute(sql);
-                    executedCount++;
-
-                    if (hasResultSet) {
-                        lastQueryType = "SELECT";
-                        try (ResultSet rs = stmt.getResultSet()) {
-                            ResultSetMetaData meta = rs.getMetaData();
-                            int colCount = meta.getColumnCount();
-                            List<String> columns = new ArrayList<>(colCount);
-                            for (int i = 1; i <= colCount; i++) {
-                                String label = meta.getColumnLabel(i);
-                                columns.add((label != null && !label.isBlank()) ? label : meta.getColumnName(i));
-                            }
-
-                            List<Map<String, Object>> rows = new ArrayList<>();
-                            while (rs.next()) {
-                                Map<String, Object> row = new LinkedHashMap<>();
-                                for (int i = 1; i <= colCount; i++) {
-                                    Object val = rs.getObject(i);
-                                    row.put(columns.get(i - 1), normalizeJdbcValue(val));
-                                }
-                                rows.add(row);
-                            }
-                            lastColumns = columns;
-                            lastRows = rows;
-                        }
-                    } else {
-                        int affected = Math.max(0, stmt.getUpdateCount());
-                        totalAffected += affected;
-                    }
-                }
-
-                if (multiStatement) {
-                    conn.commit();
-                }
-            } catch (Exception execEx) {
-                if (multiStatement) {
-                    try {
-                        conn.rollback();
-                    } catch (Exception ignored) {
-                    }
-                }
-                throw new BusinessException(
-                        "Erro no comando #" + (executedCount + 1) + " em '" + entity.getName() + "': " + execEx.getMessage()
-                );
-            }
-
-            long elapsed = System.currentTimeMillis() - start;
-            if ("SELECT".equals(lastQueryType)) {
-                String msg = multiStatement
-                        ? executedCount + " comando(s) executado(s). " + lastRows.size() + " linha(s) retornada(s) em " + elapsed + "ms."
-                        : lastRows.size() + " linha(s) retornada(s) em " + elapsed + "ms.";
-                return new DbQueryExecuteResponseDto(
-                        true,
-                        "SELECT",
-                        lastColumns,
-                        lastRows,
-                        lastRows.size(),
-                        totalAffected,
-                        elapsed,
-                        msg
-                );
-            } else {
-                String msg = multiStatement
-                        ? executedCount + " comando(s) executado(s) com commit. " + totalAffected + " linha(s) afetada(s) em " + elapsed + "ms."
-                        : "Comando executado com sucesso. " + totalAffected + " linha(s) afetada(s) em " + elapsed + "ms.";
-                return new DbQueryExecuteResponseDto(
-                        true,
-                        "UPDATE",
-                        List.of(),
-                        List.of(),
-                        0,
-                        totalAffected,
-                        elapsed,
-                        msg
-                );
-            }
+            return executeStatementsOnConnection(conn, entity.getName(), statements, timeout, maxRows, start);
         } catch (BusinessException bx) {
             throw bx;
         } catch (Exception ex) {
             throw new BusinessException("Erro ao executar SQL em '" + entity.getName() + "': " + ex.getMessage());
+        }
+    }
+
+    private DbQueryExecuteResponseDto executeStatementsOnConnection(
+            Connection conn,
+            String connectionName,
+            List<String> statements,
+            int timeout,
+            int maxRows,
+            long start
+    ) throws Exception {
+        boolean multiStatement = statements.size() > 1;
+        boolean originalAutoCommit = conn.getAutoCommit();
+        if (multiStatement && originalAutoCommit) {
+            conn.setAutoCommit(false);
+        } else if (!multiStatement && !originalAutoCommit) {
+            conn.setAutoCommit(true);
+        }
+
+        List<String> lastColumns = List.of();
+        List<Map<String, Object>> lastRows = List.of();
+        String lastQueryType = "UPDATE";
+        int totalAffected = 0;
+        int executedCount = 0;
+
+        try (Statement stmt = conn.createStatement()) {
+            stmt.setQueryTimeout(timeout);
+            stmt.setMaxRows(maxRows);
+
+            for (String sql : statements) {
+                boolean hasResultSet = stmt.execute(sql);
+                executedCount++;
+
+                if (hasResultSet) {
+                    lastQueryType = "SELECT";
+                    try (ResultSet rs = stmt.getResultSet()) {
+                        ResultSetMetaData meta = rs.getMetaData();
+                        int colCount = meta.getColumnCount();
+                        List<String> columns = new ArrayList<>(colCount);
+                        for (int i = 1; i <= colCount; i++) {
+                            String label = meta.getColumnLabel(i);
+                            columns.add((label != null && !label.isBlank()) ? label : meta.getColumnName(i));
+                        }
+
+                        List<Map<String, Object>> rows = new ArrayList<>();
+                        while (rs.next()) {
+                            Map<String, Object> row = new LinkedHashMap<>();
+                            for (int i = 1; i <= colCount; i++) {
+                                Object val = rs.getObject(i);
+                                row.put(columns.get(i - 1), normalizeJdbcValue(val));
+                            }
+                            rows.add(row);
+                        }
+                        lastColumns = columns;
+                        lastRows = rows;
+                    }
+                } else {
+                    int affected = Math.max(0, stmt.getUpdateCount());
+                    totalAffected += affected;
+                }
+            }
+
+            if (multiStatement) {
+                conn.commit();
+            }
+        } catch (Exception execEx) {
+            if (multiStatement) {
+                try {
+                    conn.rollback();
+                } catch (Exception ignored) {
+                }
+            }
+            throw new BusinessException(
+                    "Erro no comando #" + (executedCount + 1) + " em '" + connectionName + "': " + execEx.getMessage()
+            );
+        } finally {
+            if (multiStatement) {
+                try {
+                    conn.setAutoCommit(true);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
+        long elapsed = System.currentTimeMillis() - start;
+        if ("SELECT".equals(lastQueryType)) {
+            String msg = multiStatement
+                    ? executedCount + " comando(s) executado(s). " + lastRows.size() + " linha(s) retornada(s) em " + elapsed + "ms."
+                    : lastRows.size() + " linha(s) retornada(s) em " + elapsed + "ms.";
+            return new DbQueryExecuteResponseDto(
+                    true,
+                    "SELECT",
+                    lastColumns,
+                    lastRows,
+                    lastRows.size(),
+                    totalAffected,
+                    elapsed,
+                    msg
+            );
+        } else {
+            String msg = multiStatement
+                    ? executedCount + " comando(s) executado(s) com commit. " + totalAffected + " linha(s) afetada(s) em " + elapsed + "ms."
+                    : "Comando executado com sucesso. " + totalAffected + " linha(s) afetada(s) em " + elapsed + "ms.";
+            return new DbQueryExecuteResponseDto(
+                    true,
+                    "UPDATE",
+                    List.of(),
+                    List.of(),
+                    0,
+                    totalAffected,
+                    elapsed,
+                    msg
+            );
         }
     }
 

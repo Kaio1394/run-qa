@@ -18,4 +18,5 @@ public interface DbConnectionService {
     void delete(DbConnectionDeleteDto dto);
     DbConnectionTestResponseDto testConnection(DbConnectionTestRequestDto dto);
     DbQueryExecuteResponseDto executeQuery(DbQueryExecuteRequestDto dto);
+    int closeSession(String sessionKey);
 }

@@ -13,6 +13,7 @@ public record DbQueryExecuteRequestDto(
         String query,
 
         Integer timeoutSeconds,
-        Integer maxRows
+        Integer maxRows,
+        String sessionKey
 ) {
 }
