@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
-import { Database, History, Home, Radio, Server, Settings, LogOut, ShieldCheck, Workflow } from 'lucide-react';
+import { Database, Globe, History, Home, Radio, Server, Settings, LogOut, ShieldCheck, Workflow } from 'lucide-react';
 import { ApiVersionDto, getApiVersion, UserDto } from '../api/client';
+import { useI18n } from '../i18n/I18nContext';
 import { HomeSection } from '../components/HomeSection';
 import { AgentApisSection } from '../components/AgentApisSection';
 import { FlowSection } from '../components/FlowSection';
@@ -24,6 +25,7 @@ interface DashboardPageProps {
 }
 
 export function DashboardPage({ user, onLogout }: DashboardPageProps) {
+  const { lang, setLang, t } = useI18n();
   const [activeTab, setActiveTab] = useState<ActiveTab>('home');
   const [apiVersion, setApiVersion] = useState<ApiVersionDto | null>(null);
   const [apiError, setApiError] = useState(false);
@@ -50,23 +52,69 @@ export function DashboardPage({ user, onLogout }: DashboardPageProps) {
           </div>
           <div>
             <div className="sei-topbar-title">RUN-QA</div>
-            <div className="sei-topbar-subtitle">Sistema Institucional de Automação e Agentes</div>
+            <div className="sei-topbar-subtitle">{t('topbar.subtitle')}</div>
           </div>
         </div>
 
         <div className="sei-topbar-user">
+          <div
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              background: 'rgba(255,255,255,0.12)',
+              borderRadius: 6,
+              padding: 2,
+              gap: 2,
+              marginRight: 6,
+            }}
+            title="Idioma / Language"
+          >
+            <Globe size={13} style={{ margin: '0 4px', opacity: 0.85 }} />
+            <button
+              type="button"
+              onClick={() => setLang('pt')}
+              style={{
+                border: 'none',
+                borderRadius: 4,
+                padding: '3px 7px',
+                fontSize: 11,
+                fontWeight: 700,
+                cursor: 'pointer',
+                background: lang === 'pt' ? '#ffffff' : 'transparent',
+                color: lang === 'pt' ? '#003366' : '#ffffff',
+              }}
+            >
+              PT
+            </button>
+            <button
+              type="button"
+              onClick={() => setLang('en')}
+              style={{
+                border: 'none',
+                borderRadius: 4,
+                padding: '3px 7px',
+                fontSize: 11,
+                fontWeight: 700,
+                cursor: 'pointer',
+                background: lang === 'en' ? '#ffffff' : 'transparent',
+                color: lang === 'en' ? '#003366' : '#ffffff',
+              }}
+            >
+              EN
+            </button>
+          </div>
           <span className="sei-user-name">{displayName}</span>
           <span className="sei-role-badge">{user.role}</span>
           <button type="button" className="sei-btn sei-btn-ghost-light sei-btn-sm" onClick={onLogout}>
             <LogOut size={14} />
-            Sair
+            {t('topbar.logout')}
           </button>
         </div>
       </header>
 
       <div className="sei-body">
         <aside className="sei-sidebar">
-          <div className="sei-sidebar-header">MENU DE OPERAÇÕES</div>
+          <div className="sei-sidebar-header">{t('sidebar.header')}</div>
           <nav className="sei-sidebar-nav">
             <button
               type="button"
@@ -74,7 +122,7 @@ export function DashboardPage({ user, onLogout }: DashboardPageProps) {
               onClick={() => setActiveTab('home')}
             >
               <Home size={16} />
-              Início
+              {t('nav.home')}
             </button>
             <button
               type="button"
@@ -82,7 +130,7 @@ export function DashboardPage({ user, onLogout }: DashboardPageProps) {
               onClick={() => setActiveTab('agent-apis')}
             >
               <Server size={16} />
-              APIs Agente
+              {t('nav.agentApis')}
             </button>
             <button
               type="button"
@@ -90,7 +138,7 @@ export function DashboardPage({ user, onLogout }: DashboardPageProps) {
               onClick={() => setActiveTab('db-connections')}
             >
               <Database size={16} />
-              Bancos de Dados
+              {t('nav.dbConnections')}
             </button>
             <button
               type="button"
@@ -98,7 +146,7 @@ export function DashboardPage({ user, onLogout }: DashboardPageProps) {
               onClick={() => setActiveTab('tibco-templates')}
             >
               <Radio size={16} />
-              Templates TIBCO
+              {t('nav.tibcoTemplates')}
             </button>
             <button
               type="button"
@@ -106,7 +154,7 @@ export function DashboardPage({ user, onLogout }: DashboardPageProps) {
               onClick={() => setActiveTab('flow')}
             >
               <Workflow size={16} />
-              Fluxo
+              {t('nav.flow')}
             </button>
             <button
               type="button"
@@ -114,7 +162,7 @@ export function DashboardPage({ user, onLogout }: DashboardPageProps) {
               onClick={() => setActiveTab('executions')}
             >
               <History size={16} />
-              Execuções
+              {t('nav.executions')}
             </button>
             <button
               type="button"
@@ -122,7 +170,7 @@ export function DashboardPage({ user, onLogout }: DashboardPageProps) {
               onClick={() => setActiveTab('settings')}
             >
               <Settings size={16} />
-              Configurações
+              {t('nav.settings')}
             </button>
           </nav>
         </aside>
@@ -146,7 +194,7 @@ export function DashboardPage({ user, onLogout }: DashboardPageProps) {
       </div>
 
       <footer className="sei-footer">
-        <span>Run-QA • Sistema Institucional</span>
+        <span>{t('footer.brand')}</span>
         <span>
           Web v{__APP_VERSION__} • API v{apiVersion?.version ?? (apiError ? 'offline' : '...')}
         </span>

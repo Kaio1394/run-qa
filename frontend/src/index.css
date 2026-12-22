@@ -1376,3 +1376,8 @@ body,
   border-color: #94a3b8 !important;
   filter: grayscale(0.45);
 }
+
+.flow-node-icon--assert {
+  background: #dcfce7;
+  color: #15803d;
+}

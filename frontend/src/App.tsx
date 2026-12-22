@@ -8,6 +8,7 @@ import {
 } from './api/client';
 import { LoginPage } from './pages/LoginPage';
 import { DashboardPage } from './pages/DashboardPage';
+import { I18nProvider } from './i18n/I18nContext';
 
 export default function App() {
   const [user, setUser] = useState<UserDto | null>(null);
@@ -56,8 +57,16 @@ export default function App() {
   }
 
   if (!user) {
-    return <LoginPage onAuthenticated={handleAuthenticated} />;
+    return (
+      <I18nProvider>
+        <LoginPage onAuthenticated={handleAuthenticated} />
+      </I18nProvider>
+    );
   }
 
-  return <DashboardPage user={user} onLogout={handleLogout} />;
+  return (
+    <I18nProvider>
+      <DashboardPage user={user} onLogout={handleLogout} />
+    </I18nProvider>
+  );
 }

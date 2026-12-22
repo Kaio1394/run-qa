@@ -22,6 +22,7 @@ import {
   Radio,
   RefreshCw,
   Save,
+  ShieldCheck,
   Sliders,
   Square,
   Terminal,
@@ -32,6 +33,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { ActionMenu } from './ActionMenu';
+import { useI18n } from '../i18n/I18nContext';
 import {
   AgentApiDto,
   AgentScriptStatusDto,
@@ -59,7 +61,7 @@ import {
   WorkflowExecutionStatus,
 } from '../api/client';
 
-type NodeKind = 'log' | 'script' | 'http' | 'file' | 'if' | 'tibco' | 'db';
+type NodeKind = 'log' | 'script' | 'http' | 'file' | 'if' | 'tibco' | 'db' | 'assert';
 type LogMode = 'append' | 'overwrite';
 type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 type ScriptShell = 'auto' | 'bash' | 'powershell' | 'cmd';
@@ -184,7 +186,24 @@ interface DbNodeData extends BaseNodeData {
   rowCountVariableName?: string;
 }
 
-type FlowNodeData = LogNodeData | ScriptNodeData | HttpNodeData | FileNodeData | IfNodeData | TibcoNodeData | DbNodeData;
+interface AssertNodeData extends BaseNodeData {
+  kind: 'assert';
+  combinator?: IfCombinator;
+  conditions: IfConditionRule[];
+  stopOnFail?: boolean;
+  failureMessage?: string;
+  outputVariableName?: string;
+}
+
+type FlowNodeData =
+  | LogNodeData
+  | ScriptNodeData
+  | HttpNodeData
+  | FileNodeData
+  | IfNodeData
+  | TibcoNodeData
+  | DbNodeData
+  | AssertNodeData;
 
 interface FlowEdge {
   id: string;
@@ -428,6 +447,7 @@ function topologicalOrder(nodes: FlowNodeData[], edges: FlowEdge[]): FlowNodeDat
 }
 
 export function FlowSection() {
+  const { t, localizeNodeLabel } = useI18n();
   // List view state
   const [savedWorkflows, setSavedWorkflows] = useState<WorkflowDto[]>([]);
   const [loadingWorkflows, setLoadingWorkflows] = useState(true);
@@ -820,11 +840,32 @@ export function FlowSection() {
                 overwrite: true,
                 outputVariableName: '',
               }
+            : kind === 'assert'
+              ? {
+                  id,
+                  kind: 'assert',
+                  label: t('node.assert.title'),
+                  x,
+                  y,
+                  combinator: 'AND',
+                  stopOnFail: true,
+                  failureMessage: '',
+                  outputVariableName: '',
+                  conditions: [
+                    {
+                      id: createId(),
+                      conditionType: 'STRING_EQUALS',
+                      leftValue: '{{VARIAVEL}}',
+                      rightValue: 'OK',
+                      selectedAgentId: agents[0]?.id ?? '',
+                    },
+                  ],
+                }
             : kind === 'db'
               ? {
                   id,
                   kind: 'db',
-                  label: 'Banco de Dados (SQL)',
+                  label: t('node.db.title'),
                   x,
                   y,
                   connectionId: dbConnections[0]?.id ?? '',
@@ -914,6 +955,7 @@ export function FlowSection() {
       | Partial<IfNodeData>
       | Partial<TibcoNodeData>
       | Partial<DbNodeData>
+      | Partial<AssertNodeData>
   ) => {
     setNodes((prev) =>
       prev.map((n) => (n.id === id ? ({ ...n, ...patch } as FlowNodeData) : n))
@@ -999,7 +1041,16 @@ export function FlowSection() {
     e.preventDefault();
     setIsDragOverCanvas(false);
     const kind = (e.dataTransfer.getData(DND_MIME) || e.dataTransfer.getData('text/plain')) as NodeKind;
-    if (kind === 'log' || kind === 'script' || kind === 'http' || kind === 'file' || kind === 'if' || kind === 'tibco' || kind === 'db') {
+    if (
+      kind === 'log' ||
+      kind === 'script' ||
+      kind === 'http' ||
+      kind === 'file' ||
+      kind === 'if' ||
+      kind === 'tibco' ||
+      kind === 'db' ||
+      kind === 'assert'
+    ) {
       const coords = getStageCoords(e.clientX, e.clientY);
       addNodeAt(kind, Math.max(16, coords.x - NODE_WIDTH / 2), Math.max(16, coords.y - NODE_HEIGHT / 2));
     }
@@ -1159,6 +1210,7 @@ export function FlowSection() {
           n.kind === 'if' ||
           n.kind === 'tibco' ||
           n.kind === 'db' ||
+          n.kind === 'assert' ||
           (n.kind === 'log' && Boolean(n.message?.trim())))
     );
     if (!hasRunnableWork) {
@@ -1186,6 +1238,21 @@ export function FlowSection() {
           if (isFileCondition(rule.conditionType) && !rule.leftValue.trim()) {
             setSelectedNodeId(node.id);
             setEditorError('Informe o caminho do arquivo/pasta na condição de arquivo do nó "IF".');
+            return;
+          }
+        }
+      }
+      if (node.kind === 'assert') {
+        const rules = node.conditions && node.conditions.length > 0 ? node.conditions : [];
+        if (rules.length === 0) {
+          setSelectedNodeId(node.id);
+          setEditorError('Adicione pelo menos uma asserção no nó "Assert".');
+          return;
+        }
+        for (const rule of rules) {
+          if (isFileCondition(rule.conditionType) && !rule.leftValue.trim()) {
+            setSelectedNodeId(node.id);
+            setEditorError('Informe o caminho do arquivo/pasta na validação de arquivo do nó "Assert".');
             return;
           }
         }
@@ -1351,6 +1418,170 @@ export function FlowSection() {
         }
 
         setNodeStates((prev) => ({ ...prev, [node.id]: 'running' }));
+
+        if (node.kind === 'assert') {
+          const rules = node.conditions && node.conditions.length > 0 ? node.conditions : [];
+          const combinator: IfCombinator = node.combinator ?? 'AND';
+          const results: boolean[] = [];
+          let failedAgentLookup = false;
+
+          accumulatedOutput += `\n[Assert • ${node.label}] Validando ${rules.length} asserção(ões) (${combinator}):\n`;
+
+          for (let rIdx = 0; rIdx < rules.length; rIdx++) {
+            const rule = rules[rIdx];
+            const cond = rule.conditionType;
+            let ruleResult = false;
+
+            if (isFileCondition(cond)) {
+              const assertAgent =
+                agents.find((a) => a.id === rule.selectedAgentId) ??
+                agents.find((a) =>
+                  nodes.some(
+                    (other) =>
+                      (other.kind === 'script' || other.kind === 'file' || other.kind === 'tibco') &&
+                      other.selectedAgentId === a.id
+                  )
+                ) ??
+                agents[0];
+
+              if (!assertAgent) {
+                setNodeStates((prev) => ({ ...prev, [node.id]: 'failed' }));
+                finalAuditStatus = 'FAILED';
+                finalAuditError = 'Nenhuma API Agente ativa disponível para validar existência do arquivo no nó Assert.';
+                setEditorError(finalAuditError);
+                failedAgentLookup = true;
+                break;
+              }
+
+              const targetPath = resolveIfValue(rule.leftValue, runtimeVars).trim();
+              const fileRes = await executeAgentFileAction(resolveAgentBaseUrl(assertAgent), {
+                action: 'EXISTS',
+                path: targetPath,
+              });
+              const exists = Boolean(fileRes.exists);
+              ruleResult = cond === 'FILE_EXISTS' ? exists : !exists;
+              accumulatedOutput += `  #${rIdx + 1} ${IF_CONDITION_LABELS[cond]} ("${targetPath}") → ${
+                ruleResult ? 'PASS' : 'FAIL'
+              }\n`;
+            } else {
+              const left = resolveIfValue(rule.leftValue, runtimeVars);
+              const right = resolveIfValue(rule.rightValue, runtimeVars);
+              const leftNum = Number(left.trim());
+              const rightNum = Number(right.trim());
+              const listLen = parseListLength(left);
+
+              switch (cond) {
+                case 'STRING_EQUALS':
+                  ruleResult = left === right;
+                  break;
+                case 'STRING_NOT_EQUALS':
+                  ruleResult = left !== right;
+                  break;
+                case 'STRING_CONTAINS':
+                  ruleResult = left.includes(right);
+                  break;
+                case 'STRING_NOT_CONTAINS':
+                  ruleResult = !left.includes(right);
+                  break;
+                case 'STRING_STARTS_WITH':
+                  ruleResult = left.startsWith(right);
+                  break;
+                case 'STRING_ENDS_WITH':
+                  ruleResult = left.endsWith(right);
+                  break;
+                case 'IS_EMPTY':
+                  ruleResult = left.trim().length === 0;
+                  break;
+                case 'IS_NOT_EMPTY':
+                  ruleResult = left.trim().length > 0;
+                  break;
+                case 'INT_EQUALS':
+                  ruleResult = !Number.isNaN(leftNum) && !Number.isNaN(rightNum) && leftNum === rightNum;
+                  break;
+                case 'INT_NOT_EQUALS':
+                  ruleResult = !Number.isNaN(leftNum) && !Number.isNaN(rightNum) && leftNum !== rightNum;
+                  break;
+                case 'INT_GREATER_THAN':
+                  ruleResult = !Number.isNaN(leftNum) && !Number.isNaN(rightNum) && leftNum > rightNum;
+                  break;
+                case 'INT_GREATER_OR_EQUAL':
+                  ruleResult = !Number.isNaN(leftNum) && !Number.isNaN(rightNum) && leftNum >= rightNum;
+                  break;
+                case 'INT_LESS_THAN':
+                  ruleResult = !Number.isNaN(leftNum) && !Number.isNaN(rightNum) && leftNum < rightNum;
+                  break;
+                case 'INT_LESS_OR_EQUAL':
+                  ruleResult = !Number.isNaN(leftNum) && !Number.isNaN(rightNum) && leftNum <= rightNum;
+                  break;
+                case 'LIST_LEN_EQUALS':
+                  ruleResult = !Number.isNaN(rightNum) && listLen === rightNum;
+                  break;
+                case 'LIST_LEN_GREATER_THAN':
+                  ruleResult = !Number.isNaN(rightNum) && listLen > rightNum;
+                  break;
+                case 'LIST_LEN_LESS_THAN':
+                  ruleResult = !Number.isNaN(rightNum) && listLen < rightNum;
+                  break;
+                case 'LIST_IS_EMPTY':
+                  ruleResult = listLen === 0;
+                  break;
+                case 'LIST_IS_NOT_EMPTY':
+                  ruleResult = listLen > 0;
+                  break;
+              }
+
+              accumulatedOutput += isUnaryCondition(cond)
+                ? `  #${rIdx + 1} "${left}" ${IF_CONDITION_LABELS[cond]} → ${ruleResult ? 'PASS' : 'FAIL'}\n`
+                : `  #${rIdx + 1} Atual="${left}" ${IF_CONDITION_LABELS[cond]} Esperado="${right}" → ${
+                    ruleResult ? 'PASS' : 'FAIL'
+                  }\n`;
+            }
+
+            results.push(ruleResult);
+          }
+
+          if (failedAgentLookup) {
+            break;
+          }
+
+          const passed = combinator === 'OR' ? results.some(Boolean) : results.every(Boolean);
+
+          const outVar = node.outputVariableName?.trim();
+          if (outVar) {
+            const val = passed ? 'PASS' : 'FAIL';
+            runtimeVars[outVar] = val;
+            setCapturedOutputs((prev) => ({ ...prev, [outVar]: val }));
+            accumulatedOutput += `[Variável Atualizada] ${outVar}=${val}\n`;
+          }
+
+          if (passed) {
+            accumulatedOutput += `→ [ASSERT PASS] Todas as validações passaram.\n`;
+            setConsoleLog(accumulatedOutput);
+            setNodeStates((prev) => ({ ...prev, [node.id]: 'succeeded' }));
+            activateOutgoing(node.id);
+            continue;
+          } else {
+            const customMsg = node.failureMessage?.trim()
+              ? substituteVariables(node.failureMessage.trim(), runtimeVars)
+              : `Asserção falhou no nó "${node.label}".`;
+
+            if (node.stopOnFail !== false) {
+              accumulatedOutput += `→ [ASSERT FAILED] ${customMsg}\n`;
+              setConsoleLog(accumulatedOutput);
+              setNodeStates((prev) => ({ ...prev, [node.id]: 'failed' }));
+              finalAuditStatus = 'FAILED';
+              finalAuditError = customMsg;
+              setEditorError(customMsg);
+              break;
+            } else {
+              accumulatedOutput += `→ [ASSERT SOFT FAIL] ${customMsg} (continuando fluxo)\n`;
+              setConsoleLog(accumulatedOutput);
+              setNodeStates((prev) => ({ ...prev, [node.id]: 'failed' }));
+              activateOutgoing(node.id);
+              continue;
+            }
+          }
+        }
 
         if (node.kind === 'if') {
           const rules = getIfConditions(node);
@@ -2245,11 +2476,8 @@ export function FlowSection() {
           <div className="flow-editor-workspace">
             {/* Menu Interno de Nós */}
             <aside className="flow-palette">
-              <h2 className="sei-card-title">Nós Disponíveis</h2>
-              <p className="flow-palette-hint">
-                Arraste os nós para o canvas, mova livremente e <strong>arraste da bolinha direita</strong>{' '}
-                para ligar a seta a outro nó.
-              </p>
+              <h2 className="sei-card-title">{t('flow.palette.title')}</h2>
+              <p className="flow-palette-hint">{t('flow.palette.hint')}</p>
 
               <div
                 className="flow-palette-item"
@@ -2261,8 +2489,8 @@ export function FlowSection() {
                   <FileText size={15} />
                 </div>
                 <div className="flow-palette-item-info">
-                  <div className="flow-palette-item-title">Log</div>
-                  <div className="flow-palette-item-desc">Linux &amp; Windows</div>
+                  <div className="flow-palette-item-title">{t('node.log.title')}</div>
+                  <div className="flow-palette-item-desc">{t('node.log.desc')}</div>
                 </div>
                 <button
                   type="button"
@@ -2270,7 +2498,7 @@ export function FlowSection() {
                   style={{ padding: '4px 6px' }}
                   onClick={() => addNodeAt('log', 80 + nodes.length * 40, 110 + nodes.length * 30)}
                   disabled={running}
-                  title="Adicionar nó Log"
+                  title={t('node.log.title')}
                 >
                   <Plus size={13} />
                 </button>
@@ -2286,8 +2514,8 @@ export function FlowSection() {
                   <Terminal size={15} />
                 </div>
                 <div className="flow-palette-item-info">
-                  <div className="flow-palette-item-title">Executar Script</div>
-                  <div className="flow-palette-item-desc">Bash / PowerShell / CMD</div>
+                  <div className="flow-palette-item-title">{t('node.script.title')}</div>
+                  <div className="flow-palette-item-desc">{t('node.script.desc')}</div>
                 </div>
                 <button
                   type="button"
@@ -2295,7 +2523,7 @@ export function FlowSection() {
                   style={{ padding: '4px 6px' }}
                   onClick={() => addNodeAt('script', 400 + nodes.length * 40, 110 + nodes.length * 30)}
                   disabled={running}
-                  title="Adicionar nó Executar Script"
+                  title={t('node.script.title')}
                 >
                   <Plus size={13} />
                 </button>
@@ -2311,8 +2539,8 @@ export function FlowSection() {
                   <FolderOpen size={15} />
                 </div>
                 <div className="flow-palette-item-info">
-                  <div className="flow-palette-item-title">Arquivo</div>
-                  <div className="flow-palette-item-desc">Ler, criar, mover, excluir</div>
+                  <div className="flow-palette-item-title">{t('node.file.title')}</div>
+                  <div className="flow-palette-item-desc">{t('node.file.desc')}</div>
                 </div>
                 <button
                   type="button"
@@ -2320,7 +2548,7 @@ export function FlowSection() {
                   style={{ padding: '4px 6px' }}
                   onClick={() => addNodeAt('file', 220 + nodes.length * 40, 260 + nodes.length * 30)}
                   disabled={running}
-                  title="Adicionar nó Arquivo"
+                  title={t('node.file.title')}
                 >
                   <Plus size={13} />
                 </button>
@@ -2336,8 +2564,8 @@ export function FlowSection() {
                   <Globe size={15} />
                 </div>
                 <div className="flow-palette-item-info">
-                  <div className="flow-palette-item-title">Chamar API</div>
-                  <div className="flow-palette-item-desc">Requisição HTTP / REST</div>
+                  <div className="flow-palette-item-title">{t('node.http.title')}</div>
+                  <div className="flow-palette-item-desc">{t('node.http.desc')}</div>
                 </div>
                 <button
                   type="button"
@@ -2345,7 +2573,7 @@ export function FlowSection() {
                   style={{ padding: '4px 6px' }}
                   onClick={() => addNodeAt('http', 260 + nodes.length * 40, 220 + nodes.length * 30)}
                   disabled={running}
-                  title="Adicionar nó Chamar API"
+                  title={t('node.http.title')}
                 >
                   <Plus size={13} />
                 </button>
@@ -2361,8 +2589,8 @@ export function FlowSection() {
                   <Database size={15} />
                 </div>
                 <div className="flow-palette-item-info">
-                  <div className="flow-palette-item-title">Banco de Dados (SQL)</div>
-                  <div className="flow-palette-item-desc">Oracle / Postgres / SQL</div>
+                  <div className="flow-palette-item-title">{t('node.db.title')}</div>
+                  <div className="flow-palette-item-desc">{t('node.db.desc')}</div>
                 </div>
                 <button
                   type="button"
@@ -2370,7 +2598,7 @@ export function FlowSection() {
                   style={{ padding: '4px 6px' }}
                   onClick={() => addNodeAt('db', 260 + nodes.length * 40, 260 + nodes.length * 30)}
                   disabled={running}
-                  title="Adicionar nó Banco de Dados (SQL)"
+                  title={t('node.db.title')}
                 >
                   <Plus size={13} />
                 </button>
@@ -2386,8 +2614,8 @@ export function FlowSection() {
                   <Radio size={15} />
                 </div>
                 <div className="flow-palette-item-info">
-                  <div className="flow-palette-item-title">TIBCO Rendezvous</div>
-                  <div className="flow-palette-item-desc">Mensageria CSV + Template</div>
+                  <div className="flow-palette-item-title">{t('node.tibco.title')}</div>
+                  <div className="flow-palette-item-desc">{t('node.tibco.desc')}</div>
                 </div>
                 <button
                   type="button"
@@ -2395,7 +2623,32 @@ export function FlowSection() {
                   style={{ padding: '4px 6px' }}
                   onClick={() => addNodeAt('tibco', 260 + nodes.length * 40, 240 + nodes.length * 30)}
                   disabled={running}
-                  title="Adicionar nó TIBCO Rendezvous"
+                  title={t('node.tibco.title')}
+                >
+                  <Plus size={13} />
+                </button>
+              </div>
+
+              <div
+                className="flow-palette-item"
+                draggable={!running}
+                onDragStart={(e) => handlePaletteDragStart(e, 'assert')}
+              >
+                <GripVertical size={15} color="#94a3b8" />
+                <div className="flow-node-icon flow-node-icon--assert">
+                  <ShieldCheck size={15} />
+                </div>
+                <div className="flow-palette-item-info">
+                  <div className="flow-palette-item-title">{t('node.assert.title')}</div>
+                  <div className="flow-palette-item-desc">{t('node.assert.desc')}</div>
+                </div>
+                <button
+                  type="button"
+                  className="sei-btn sei-btn-secondary sei-btn-sm"
+                  style={{ padding: '4px 6px' }}
+                  onClick={() => addNodeAt('assert', 280 + nodes.length * 40, 220 + nodes.length * 30)}
+                  disabled={running}
+                  title={t('node.assert.title')}
                 >
                   <Plus size={13} />
                 </button>
@@ -2411,8 +2664,8 @@ export function FlowSection() {
                   <GitBranch size={15} />
                 </div>
                 <div className="flow-palette-item-info">
-                  <div className="flow-palette-item-title">IF (Condição)</div>
-                  <div className="flow-palette-item-desc">Desvio Sim / Não</div>
+                  <div className="flow-palette-item-title">{t('node.if.title')}</div>
+                  <div className="flow-palette-item-desc">{t('node.if.desc')}</div>
                 </div>
                 <button
                   type="button"
@@ -2718,6 +2971,8 @@ export function FlowSection() {
                                   ? 'flow-node-icon--http'
                                   : node.kind === 'file'
                                     ? 'flow-node-icon--file'
+                                    : node.kind === 'assert'
+                                      ? 'flow-node-icon--assert'
                                     : node.kind === 'db'
                                       ? 'flow-node-icon--db'
                                     : node.kind === 'tibco'
@@ -2733,6 +2988,8 @@ export function FlowSection() {
                               <Globe size={16} />
                             ) : node.kind === 'file' ? (
                               <FolderOpen size={16} />
+                            ) : node.kind === 'assert' ? (
+                              <ShieldCheck size={16} />
                             ) : node.kind === 'db' ? (
                               <Database size={16} />
                             ) : node.kind === 'tibco' ? (
@@ -2745,7 +3002,7 @@ export function FlowSection() {
                           </div>
                           <div>
                             <div className="flow-node-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                              <span>{node.label}</span>
+                              <span>{localizeNodeLabel(node.kind, node.label)}</span>
                               {node.disabled && (
                                 <span
                                   style={{
@@ -2758,26 +3015,28 @@ export function FlowSection() {
                                     letterSpacing: '0.03em',
                                   }}
                                 >
-                                  COMENTADO
+                                  {t('flow.badge.commented')}
                                 </span>
                               )}
                             </div>
                             <div className="flow-node-type">
                               {node.kind === 'log'
-                                ? 'Arquivo de Log'
+                                ? t('node.log.type')
                                 : node.kind === 'http'
-                                  ? `HTTP ${node.method}`
+                                  ? `${t('node.http.type')} ${node.method}`
                                   : node.kind === 'file'
                                     ? FILE_ACTION_LABELS[node.action]
+                                    : node.kind === 'assert'
+                                      ? t('node.assert.type')
                                     : node.kind === 'db'
-                                      ? `SQL (${dbConnections.find((c) => c.id === node.connectionId)?.dbType || 'DB'})`
+                                      ? `${t('node.db.type')} (${dbConnections.find((c) => c.id === node.connectionId)?.dbType || 'DB'})`
                                     : node.kind === 'tibco'
                                       ? node.dryRun
                                         ? 'TIBCO RV (Dry-Run)'
-                                        : 'TIBCO Rendezvous'
+                                        : t('node.tibco.type')
                                     : node.kind === 'if'
-                                      ? 'Condição (IF)'
-                                      : `Script (${node.shell || 'auto'})`}
+                                      ? t('node.if.type')
+                                      : `${t('node.script.type')} (${node.shell || 'auto'})`}
                             </div>
                           </div>
                         </div>
@@ -2821,6 +3080,17 @@ export function FlowSection() {
                               <span>
                                 {node.outputVariableName ? `→ ${node.outputVariableName}` : node.action}
                               </span>
+                            </div>
+                          </>
+                        ) : node.kind === 'assert' ? (
+                          <>
+                            <div className="flow-node-preview">
+                              {node.conditions.length} {node.conditions.length === 1 ? 'asserção' : 'asserções'} (
+                              {node.combinator ?? 'AND'})
+                            </div>
+                            <div className="flow-node-meta">
+                              <span>{node.stopOnFail !== false ? 'Hard Assert' : 'Soft Assert'}</span>
+                              <span>{node.outputVariableName ? `→ ${node.outputVariableName}` : 'QA'}</span>
                             </div>
                           </>
                         ) : node.kind === 'db' ? (
@@ -3230,20 +3500,8 @@ export function FlowSection() {
                   <div className="sei-card-header" style={{ marginBottom: 0 }}>
                     <h2 className="sei-card-title">
                       {selectedNode
-                        ? selectedNode.kind === 'log'
-                          ? 'Nó: Log'
-                          : selectedNode.kind === 'http'
-                            ? 'Nó: Chamar API'
-                            : selectedNode.kind === 'file'
-                              ? 'Nó: Arquivo'
-                              : selectedNode.kind === 'db'
-                                ? 'Nó: Banco de Dados (SQL)'
-                              : selectedNode.kind === 'tibco'
-                                ? 'Nó: TIBCO Rendezvous'
-                              : selectedNode.kind === 'if'
-                                ? 'Nó: IF (Condição)'
-                                : 'Nó: Executar Script'
-                        : 'Nenhum nó selecionado'}
+                        ? `${t('inspector.prefix')} ${t(`node.${selectedNode.kind}.title`)}`
+                        : t('inspector.none')}
                     </h2>
                   </div>
 
@@ -3354,6 +3612,229 @@ export function FlowSection() {
                                   ))}
                               </div>
                             )}
+                          </div>
+                        </>
+                      ) : selectedNode.kind === 'assert' ? (
+                        <>
+                          {selectedNode.conditions.length > 1 && (
+                            <div className="sei-field">
+                              <label htmlFor="node-assert-combinator">Combinador das Asserções</label>
+                              <select
+                                id="node-assert-combinator"
+                                className="sei-select"
+                                value={selectedNode.combinator ?? 'AND'}
+                                onChange={(e) =>
+                                  updateNode(selectedNode.id, { combinator: e.target.value as IfCombinator })
+                                }
+                              >
+                                <option value="AND">AND (todas devem passar)</option>
+                                <option value="OR">OR (pelo menos uma deve passar)</option>
+                              </select>
+                            </div>
+                          )}
+
+                          {selectedNode.conditions.map((rule, rIdx) => {
+                            const updateRule = (patch: Partial<IfConditionRule>) => {
+                              const next = selectedNode.conditions.map((r) =>
+                                r.id === rule.id ? { ...r, ...patch } : r
+                              );
+                              updateNode(selectedNode.id, { conditions: next });
+                            };
+                            const removeRule = () => {
+                              if (selectedNode.conditions.length <= 1) return;
+                              updateNode(selectedNode.id, {
+                                conditions: selectedNode.conditions.filter((r) => r.id !== rule.id),
+                              });
+                            };
+
+                            return (
+                              <div
+                                key={rule.id}
+                                style={{
+                                  border: '1px solid #cbd5e1',
+                                  borderRadius: 8,
+                                  padding: 10,
+                                  background: '#f8fafc',
+                                  display: 'grid',
+                                  gap: 8,
+                                }}
+                              >
+                                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                  <strong style={{ fontSize: 12, color: '#003366' }}>Asserção #{rIdx + 1}</strong>
+                                  {selectedNode.conditions.length > 1 && (
+                                    <button
+                                      type="button"
+                                      className="sei-btn sei-btn-secondary sei-btn-sm"
+                                      style={{ padding: '2px 6px', color: '#dc2626' }}
+                                      onClick={removeRule}
+                                    >
+                                      <Trash2 size={12} />
+                                    </button>
+                                  )}
+                                </div>
+
+                                <div className="sei-field">
+                                  <label>Tipo de Validação</label>
+                                  <select
+                                    className="sei-select"
+                                    value={rule.conditionType}
+                                    onChange={(e) =>
+                                      updateRule({ conditionType: e.target.value as IfConditionType })
+                                    }
+                                  >
+                                    <optgroup label="Texto / String">
+                                      <option value="STRING_EQUALS">Texto igual a (==)</option>
+                                      <option value="STRING_NOT_EQUALS">Texto diferente de (!=)</option>
+                                      <option value="STRING_CONTAINS">Texto contém</option>
+                                      <option value="STRING_NOT_CONTAINS">Texto não contém</option>
+                                      <option value="STRING_STARTS_WITH">Começa com</option>
+                                      <option value="STRING_ENDS_WITH">Termina com</option>
+                                      <option value="IS_EMPTY">Está vazio</option>
+                                      <option value="IS_NOT_EMPTY">Não está vazio</option>
+                                    </optgroup>
+                                    <optgroup label="Números (Int / Decimal)">
+                                      <option value="INT_EQUALS">Número igual a (==)</option>
+                                      <option value="INT_NOT_EQUALS">Número diferente de (!=)</option>
+                                      <option value="INT_GREATER_THAN">Maior que (&gt;)</option>
+                                      <option value="INT_GREATER_OR_EQUAL">Maior ou igual (&gt;=)</option>
+                                      <option value="INT_LESS_THAN">Menor que (&lt;)</option>
+                                      <option value="INT_LESS_OR_EQUAL">Menor ou igual (&lt;=)</option>
+                                    </optgroup>
+                                    <optgroup label="Listas">
+                                      <option value="LIST_LEN_EQUALS">Tamanho da lista igual a (==)</option>
+                                      <option value="LIST_LEN_GREATER_THAN">Tamanho da lista maior que (&gt;)</option>
+                                      <option value="LIST_LEN_LESS_THAN">Tamanho da lista menor que (&lt;)</option>
+                                      <option value="LIST_IS_EMPTY">Lista está vazia</option>
+                                      <option value="LIST_IS_NOT_EMPTY">Lista não está vazia</option>
+                                    </optgroup>
+                                    <optgroup label="Ações de Arquivo">
+                                      <option value="FILE_EXISTS">Arquivo / Pasta existe</option>
+                                      <option value="FILE_NOT_EXISTS">Arquivo / Pasta NÃO existe</option>
+                                    </optgroup>
+                                  </select>
+                                </div>
+
+                                <div className="sei-field">
+                                  <label>
+                                    {isFileCondition(rule.conditionType)
+                                      ? 'Caminho do Arquivo / Pasta (aceita {{VAR}})'
+                                      : 'Valor Atual / Variável (aceita {{VAR}})'}
+                                  </label>
+                                  <input
+                                    className="sei-input"
+                                    type="text"
+                                    value={rule.leftValue}
+                                    onChange={(e) => updateRule({ leftValue: e.target.value })}
+                                    placeholder="{{MINHA_VAR}}"
+                                  />
+                                </div>
+
+                                {!isUnaryCondition(rule.conditionType) && (
+                                  <div className="sei-field">
+                                    <label>Valor Esperado (aceita {'{{VAR}}'})</label>
+                                    <input
+                                      className="sei-input"
+                                      type="text"
+                                      value={rule.rightValue}
+                                      onChange={(e) => updateRule({ rightValue: e.target.value })}
+                                      placeholder="Ex.: 200 ou {{ESPERADO}}"
+                                    />
+                                  </div>
+                                )}
+
+                                {isFileCondition(rule.conditionType) && (
+                                  <div className="sei-field">
+                                    <label>Agente para checar arquivo</label>
+                                    <select
+                                      className="sei-select"
+                                      value={rule.selectedAgentId || ''}
+                                      onChange={(e) => updateRule({ selectedAgentId: e.target.value })}
+                                    >
+                                      <option value="">Automático (primeiro agente ativo)</option>
+                                      {agents.map((a) => (
+                                        <option key={a.id} value={a.id}>
+                                          {a.name}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+
+                          <button
+                            type="button"
+                            className="sei-btn sei-btn-secondary sei-btn-sm"
+                            onClick={() =>
+                              updateNode(selectedNode.id, {
+                                conditions: [
+                                  ...selectedNode.conditions,
+                                  {
+                                    id: createId(),
+                                    conditionType: 'STRING_EQUALS',
+                                    leftValue: '',
+                                    rightValue: '',
+                                    selectedAgentId: agents[0]?.id ?? '',
+                                  },
+                                ],
+                              })
+                            }
+                          >
+                            <Plus size={13} />
+                            Adicionar Asserção
+                          </button>
+
+                          {variables.filter((v) => v.name.trim()).length > 0 && (
+                            <div style={{ fontSize: 11.5, color: '#475569' }}>
+                              Variáveis disponíveis:{' '}
+                              {variables
+                                .filter((v) => v.name.trim())
+                                .map((v) => `{{${v.name.trim()}}}`)
+                                .join(', ')}
+                            </div>
+                          )}
+
+                          <div className="sei-field">
+                            <label htmlFor="node-assert-msg">Mensagem de falha personalizada (opcional, aceita {'{{VAR}}'})</label>
+                            <input
+                              id="node-assert-msg"
+                              className="sei-input"
+                              type="text"
+                              value={selectedNode.failureMessage || ''}
+                              onChange={(e) => updateNode(selectedNode.id, { failureMessage: e.target.value })}
+                              placeholder="Ex.: Esperava status 200, mas retornou {{HTTP_STATUS}}"
+                            />
+                          </div>
+
+                          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
+                            <input
+                              type="checkbox"
+                              checked={selectedNode.stopOnFail !== false}
+                              onChange={(e) => updateNode(selectedNode.id, { stopOnFail: e.target.checked })}
+                            />
+                            Parar fluxo e marcar execução como FAILED se falhar
+                          </label>
+
+                          <div className="sei-field">
+                            <label htmlFor="node-assert-outvar">Salvar resultado (PASS/FAIL) na variável (opcional)</label>
+                            <select
+                              id="node-assert-outvar"
+                              className="sei-select"
+                              value={selectedNode.outputVariableName || ''}
+                              onChange={(e) =>
+                                updateNode(selectedNode.id, { outputVariableName: e.target.value })
+                              }
+                            >
+                              <option value="">Não salvar</option>
+                              {variables
+                                .filter((v) => v.name.trim())
+                                .map((v) => (
+                                  <option key={v.id} value={v.name.trim()}>
+                                    {v.name.trim()} ({v.scope} • {v.valueType})
+                                  </option>
+                                ))}
+                            </select>
                           </div>
                         </>
                       ) : selectedNode.kind === 'db' ? (
@@ -4474,7 +4955,7 @@ export function FlowSection() {
                   }}
                 >
                   {targetNode.disabled ? <Eye size={15} color="#0369a1" /> : <EyeOff size={15} color="#64748b" />}
-                  {targetNode.disabled ? 'Descomentar nó (ativar)' : 'Comentar nó (desativar)'}
+                  {targetNode.disabled ? t('flow.context.uncomment') : t('flow.context.comment')}
                 </button>
                 <div style={{ height: 1, background: '#e2e8f0', margin: '4px 0' }} />
                 <button
@@ -4500,7 +4981,7 @@ export function FlowSection() {
                   }}
                 >
                   <Trash2 size={15} />
-                  Remover nó
+                  {t('flow.context.remove')}
                 </button>
               </div>
             );
