@@ -774,7 +774,7 @@ export function FlowSection() {
   };
 
   const applyZoom = (nextZoomRaw: number, focalClientX?: number, focalClientY?: number) => {
-    const nextZoom = Math.min(2, Math.max(0.35, Number(nextZoomRaw.toFixed(2))));
+    const nextZoom = Math.min(2.5, Math.max(0.2, Number(nextZoomRaw.toFixed(2))));
     const vp = viewportRef.current;
     if (vp && focalClientX !== undefined && focalClientY !== undefined) {
       const vpRect = vp.getBoundingClientRect();
@@ -1101,7 +1101,7 @@ export function FlowSection() {
       kind === 'subflow'
     ) {
       const coords = getStageCoords(e.clientX, e.clientY);
-      addNodeAt(kind, Math.max(16, coords.x - NODE_WIDTH / 2), Math.max(16, coords.y - NODE_HEIGHT / 2));
+      addNodeAt(kind, Math.round(coords.x - NODE_WIDTH / 2), Math.round(coords.y - NODE_HEIGHT / 2));
     }
   };
 
@@ -1135,8 +1135,8 @@ export function FlowSection() {
   const handleStagePointerMove = (e: PointerEvent<HTMLDivElement>) => {
     if (draggingNode) {
       const coords = getStageCoords(e.clientX, e.clientY);
-      const nextX = Math.max(16, coords.x - draggingNode.offsetX);
-      const nextY = Math.max(16, coords.y - draggingNode.offsetY);
+      const nextX = Math.round(coords.x - draggingNode.offsetX);
+      const nextY = Math.round(coords.y - draggingNode.offsetY);
       setNodes((prev) =>
         prev.map((n) => (n.id === draggingNode.id ? { ...n, x: nextX, y: nextY } : n))
       );
@@ -2962,7 +2962,10 @@ export function FlowSection() {
               onDrop={handleCanvasDrop}
               onWheel={handleViewportWheel}
               onPointerDown={handleViewportPointerDown}
+              onPointerMove={handleStagePointerMove}
+              onPointerUp={handleStagePointerUp}
               onMouseDown={handleViewportMouseDown}
+              onClick={() => setSelectedNodeId(null)}
               onAuxClick={(e) => {
                 if (e.button === 1) e.preventDefault();
               }}
@@ -2971,9 +2974,6 @@ export function FlowSection() {
                 ref={stageRef}
                 className="flow-canvas-stage"
                 style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
-                onPointerMove={handleStagePointerMove}
-                onPointerUp={handleStagePointerUp}
-                onClick={() => setSelectedNodeId(null)}
               >
                 {nodes.length === 0 && (
                   <div className="flow-empty-overlay">
