@@ -311,7 +311,11 @@ function parseWorkflowGraph(rawJson: string): StoredFlowGraph {
               ? v.direction
               : 'internal',
         valueType:
-          v.valueType === 'string' || v.valueType === 'int' || v.valueType === 'list'
+          v.valueType === 'string' ||
+          v.valueType === 'int' ||
+          v.valueType === 'list' ||
+          v.valueType === 'table' ||
+          v.valueType === 'dictionary'
             ? v.valueType
             : 'string',
         defaultValue: typeof v.defaultValue === 'string' ? v.defaultValue : '',
