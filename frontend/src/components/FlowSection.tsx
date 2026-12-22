@@ -7,6 +7,7 @@ import {
   ChevronRight,
   ChevronUp,
   Clock,
+  Code2,
   Database,
   Download,
   Edit2,
@@ -501,6 +502,11 @@ export function FlowSection() {
     x: number;
     y: number;
   } | null>(null);
+  const [sqlEditorNodeId, setSqlEditorNodeId] = useState<string | null>(null);
+  const [sqlTestLoading, setSqlTestLoading] = useState(false);
+  const [sqlTestOutput, setSqlTestOutput] = useState<{ ok: boolean; text: string } | null>(null);
+  const sqlTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const sqlGutterRef = useRef<HTMLPreElement | null>(null);
 
   useEffect(() => {
     if (!contextMenu) return;
@@ -4094,37 +4100,35 @@ export function FlowSection() {
                           </div>
 
                           <div className="sei-field">
-                            <label htmlFor="node-db-query">Query SQL (aceita {'{{VARIAVEL}}'})</label>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                              <label htmlFor="node-db-query" style={{ margin: 0 }}>
+                                Query SQL (aceita {'{{VARIAVEL}}'})
+                              </label>
+                              <button
+                                type="button"
+                                className="sei-btn sei-btn-primary sei-btn-sm"
+                                style={{ padding: '3px 8px', fontSize: 11.5 }}
+                                onClick={() => {
+                                  setSqlTestOutput(null);
+                                  setSqlEditorNodeId(selectedNode.id);
+                                }}
+                              >
+                                <Code2 size={13} />
+                                Abrir Editor SQL
+                              </button>
+                            </div>
                             <textarea
                               id="node-db-query"
                               className="sei-textarea"
-                              rows={6}
+                              rows={5}
                               style={{ fontFamily: 'monospace', fontSize: 12 }}
                               value={selectedNode.query}
                               onChange={(e) => updateNode(selectedNode.id, { query: e.target.value })}
-                              placeholder="Ex.: INSERT INTO minha_tabela (col) VALUES ('{{MINHA_VAR}}')"
+                              placeholder="Ex.: DELETE FROM tabela WHERE id IN ({{seq_ids}});"
                             />
-                            {variables.filter((v) => v.name.trim()).length > 0 && (
-                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 6 }}>
-                                {variables
-                                  .filter((v) => v.name.trim())
-                                  .map((v) => (
-                                    <button
-                                      key={v.id}
-                                      type="button"
-                                      className="sei-btn sei-btn-secondary sei-btn-sm"
-                                      style={{ fontSize: 11, padding: '2px 6px' }}
-                                      onClick={() =>
-                                        updateNode(selectedNode.id, {
-                                          query: `${selectedNode.query}{{${v.name.trim()}}}`,
-                                        })
-                                      }
-                                    >
-                                      + {`{{${v.name.trim()}}}`}
-                                    </button>
-                                  ))}
-                              </div>
-                            )}
+                            <div style={{ fontSize: 11, color: '#64748b', marginTop: 4 }}>
+                              Suporta múltiplos comandos separados por <code>;</code> (executados em sequência na mesma transação).
+                            </div>
                           </div>
 
                           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
@@ -5142,6 +5146,298 @@ export function FlowSection() {
               )}
             </aside>
           </div>
+
+          {/* Modal Editor SQL */}
+          {sqlEditorNodeId && (() => {
+            const dbNode = nodes.find((n) => n.id === sqlEditorNodeId);
+            if (!dbNode || dbNode.kind !== 'db') return null;
+            const lines = (dbNode.query || '').split('\n');
+            const lineNumbers = lines.map((_, idx) => idx + 1).join('\n');
+            const stmtCount = (dbNode.query || '')
+              .split(';')
+              .map((s) => s.trim())
+              .filter(Boolean).length;
+            const activeConn = dbConnections.find((c) => c.id === dbNode.connectionId);
+
+            const insertVarAtCursor = (varName: string) => {
+              const token = `{{${varName}}}`;
+              const ta = sqlTextareaRef.current;
+              if (!ta) {
+                updateNode(dbNode.id, { query: `${dbNode.query}${token}` });
+                return;
+              }
+              const start = ta.selectionStart ?? dbNode.query.length;
+              const end = ta.selectionEnd ?? dbNode.query.length;
+              const next = dbNode.query.slice(0, start) + token + dbNode.query.slice(end);
+              updateNode(dbNode.id, { query: next });
+              requestAnimationFrame(() => {
+                ta.focus();
+                ta.setSelectionRange(start + token.length, start + token.length);
+              });
+            };
+
+            const handleTestSqlInModal = async () => {
+              if (!activeConn) {
+                setSqlTestOutput({ ok: false, text: 'Selecione uma conexão de banco no nó antes de testar.' });
+                return;
+              }
+              if (!dbNode.query.trim()) {
+                setSqlTestOutput({ ok: false, text: 'Informe pelo menos um comando SQL.' });
+                return;
+              }
+              setSqlTestLoading(true);
+              setSqlTestOutput(null);
+              try {
+                const defaultVars: Record<string, string> = {};
+                for (const v of variables) {
+                  if (v.name.trim()) defaultVars[v.name.trim()] = v.defaultValue;
+                }
+                const resolved = substituteVariables(dbNode.query, defaultVars);
+                const res = await executeDbQuery({
+                  connectionId: activeConn.id,
+                  query: resolved,
+                  timeoutSeconds: dbNode.timeoutSeconds || 30,
+                  maxRows: dbNode.maxRows || 500,
+                });
+                const preview =
+                  res.queryType === 'SELECT' && res.rows.length > 0
+                    ? `\n${JSON.stringify(res.rows.slice(0, 15), null, 2)}`
+                    : '';
+                setSqlTestOutput({ ok: true, text: `${res.message}${preview}` });
+              } catch (err) {
+                setSqlTestOutput({
+                  ok: false,
+                  text: err instanceof Error ? err.message : 'Erro ao executar SQL.',
+                });
+              } finally {
+                setSqlTestLoading(false);
+              }
+            };
+
+            return (
+              <div
+                style={{
+                  position: 'fixed',
+                  inset: 0,
+                  background: 'rgba(15, 23, 42, 0.62)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  zIndex: 2500,
+                  padding: 20,
+                }}
+                onClick={() => setSqlEditorNodeId(null)}
+              >
+                <div
+                  style={{
+                    width: '100%',
+                    maxWidth: 1080,
+                    height: '82vh',
+                    background: '#0f172a',
+                    color: '#e2e8f0',
+                    borderRadius: 10,
+                    border: '1px solid #334155',
+                    boxShadow: '0 24px 64px rgba(0,0,0,0.45)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    overflow: 'hidden',
+                  }}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {/* Header */}
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      padding: '12px 16px',
+                      background: '#003366',
+                      borderBottom: '1px solid #1e3a5f',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                      <Database size={17} />
+                      <div>
+                        <div style={{ fontWeight: 700, fontSize: 14 }}>
+                          Editor SQL — {dbNode.label}
+                        </div>
+                        <div style={{ fontSize: 11.5, opacity: 0.85 }}>
+                          {activeConn ? `${activeConn.name} (${activeConn.dbType})` : 'Nenhuma conexão selecionada'} •{' '}
+                          {lines.length} linha(s) • {stmtCount} comando(s)
+                        </div>
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <button
+                        type="button"
+                        className="sei-btn sei-btn-secondary sei-btn-sm"
+                        onClick={handleTestSqlInModal}
+                        disabled={sqlTestLoading || !activeConn}
+                      >
+                        <Play size={13} />
+                        {sqlTestLoading ? 'Executando...' : 'Executar Teste'}
+                      </button>
+                      <button
+                        type="button"
+                        className="sei-btn sei-btn-ghost-light sei-btn-sm"
+                        onClick={() => setSqlEditorNodeId(null)}
+                      >
+                        <X size={15} />
+                        Fechar
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Barra de variáveis */}
+                  <div
+                    style={{
+                      padding: '8px 16px',
+                      background: '#1e293b',
+                      borderBottom: '1px solid #334155',
+                      display: 'flex',
+                      alignItems: 'center',
+                      flexWrap: 'wrap',
+                      gap: 6,
+                      fontSize: 12,
+                    }}
+                  >
+                    <span style={{ color: '#94a3b8', fontWeight: 600 }}>Inserir variável:</span>
+                    {variables.filter((v) => v.name.trim()).length === 0 ? (
+                      <span style={{ color: '#64748b' }}>Nenhuma variável criada no fluxo</span>
+                    ) : (
+                      variables
+                        .filter((v) => v.name.trim())
+                        .map((v) => (
+                          <button
+                            key={v.id}
+                            type="button"
+                            onClick={() => insertVarAtCursor(v.name.trim())}
+                            style={{
+                              border: '1px solid #475569',
+                              background: '#0f172a',
+                              color: '#38bdf8',
+                              borderRadius: 4,
+                              padding: '2px 8px',
+                              fontSize: 11.5,
+                              fontFamily: 'monospace',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            {`{{${v.name.trim()}}}`}
+                          </button>
+                        ))
+                    )}
+                  </div>
+
+                  {/* Editor com numeração de linhas */}
+                  <div style={{ flex: 1, display: 'flex', overflow: 'hidden', position: 'relative' }}>
+                    <pre
+                      ref={sqlGutterRef}
+                      style={{
+                        margin: 0,
+                        padding: '14px 10px',
+                        minWidth: 48,
+                        textAlign: 'right',
+                        background: '#0b1120',
+                        color: '#64748b',
+                        borderRight: '1px solid #1e293b',
+                        fontFamily: 'Consolas, "Fira Code", monospace',
+                        fontSize: 13,
+                        lineHeight: '21px',
+                        userSelect: 'none',
+                        overflow: 'hidden',
+                      }}
+                    >
+                      {lineNumbers}
+                    </pre>
+                    <textarea
+                      ref={sqlTextareaRef}
+                      spellCheck={false}
+                      value={dbNode.query}
+                      onChange={(e) => updateNode(dbNode.id, { query: e.target.value })}
+                      onScroll={(e) => {
+                        if (sqlGutterRef.current) {
+                          sqlGutterRef.current.scrollTop = e.currentTarget.scrollTop;
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Tab') {
+                          e.preventDefault();
+                          const ta = e.currentTarget;
+                          const start = ta.selectionStart;
+                          const end = ta.selectionEnd;
+                          const next = dbNode.query.slice(0, start) + '  ' + dbNode.query.slice(end);
+                          updateNode(dbNode.id, { query: next });
+                          requestAnimationFrame(() => ta.setSelectionRange(start + 2, start + 2));
+                        }
+                      }}
+                      placeholder={'-- Cole aqui seus comandos SQL separados por ;\nDELETE FROM minha_tabela WHERE scrt_id IN ({{seq_ids}});\nSELECT COUNT(*) FROM minha_tabela;'}
+                      style={{
+                        flex: 1,
+                        margin: 0,
+                        padding: '14px 16px',
+                        background: '#0f172a',
+                        color: '#f8fafc',
+                        border: 'none',
+                        outline: 'none',
+                        resize: 'none',
+                        fontFamily: 'Consolas, "Fira Code", monospace',
+                        fontSize: 13,
+                        lineHeight: '21px',
+                        whiteSpace: 'pre',
+                        overflow: 'auto',
+                      }}
+                    />
+                  </div>
+
+                  {/* Saída do teste SQL */}
+                  {sqlTestOutput && (
+                    <div
+                      style={{
+                        maxHeight: 190,
+                        overflowY: 'auto',
+                        padding: '10px 16px',
+                        background: sqlTestOutput.ok ? '#052e16' : '#450a0a',
+                        borderTop: `1px solid ${sqlTestOutput.ok ? '#166534' : '#991b1b'}`,
+                        color: sqlTestOutput.ok ? '#bbf7d0' : '#fecaca',
+                        fontFamily: 'monospace',
+                        fontSize: 12,
+                        whiteSpace: 'pre-wrap',
+                      }}
+                    >
+                      {sqlTestOutput.text}
+                    </div>
+                  )}
+
+                  {/* Footer */}
+                  <div
+                    style={{
+                      padding: '10px 16px',
+                      background: '#1e293b',
+                      borderTop: '1px solid #334155',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      fontSize: 12,
+                      color: '#94a3b8',
+                    }}
+                  >
+                    <span>
+                      Dica: múltiplos comandos separados por <code>;</code> rodam em sequência na mesma transação (COMMIT / ROLLBACK).
+                    </span>
+                    <button
+                      type="button"
+                      className="sei-btn sei-btn-primary sei-btn-sm"
+                      onClick={() => setSqlEditorNodeId(null)}
+                    >
+                      <Save size={14} />
+                      Concluir Edição
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Menu de contexto (botão direito no nó) */}
           {contextMenu && (() => {

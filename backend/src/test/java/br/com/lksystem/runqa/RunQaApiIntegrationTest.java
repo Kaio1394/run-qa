@@ -330,13 +330,14 @@ class RunQaApiIntegrationTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.of(
                                 "connectionId", dbConnId,
-                                "query", "SELECT 42 AS TOTAL"
+                                "query", "CREATE TABLE tb_multi_test (id INT); INSERT INTO tb_multi_test VALUES (1); INSERT INTO tb_multi_test VALUES (2); SELECT COUNT(*) AS TOTAL FROM tb_multi_test;"
                         ))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.success").value(true))
                 .andExpect(jsonPath("$.queryType").value("SELECT"))
                 .andExpect(jsonPath("$.rowCount").value(1))
-                .andExpect(jsonPath("$.rows[0].TOTAL").value(42));
+                .andExpect(jsonPath("$.affectedRows").value(2))
+                .andExpect(jsonPath("$.rows[0].TOTAL").value(2));
 
         mockMvc.perform(delete("/api/v1/db-connections")
                         .header("Authorization", "Bearer " + adminToken)

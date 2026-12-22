@@ -209,64 +209,192 @@ public class DbConnectionServiceImpl implements DbConnectionService {
                 ? 500
                 : Math.min(dto.maxRows(), 5000);
 
-        String sql = sanitizeSql(dto.query(), entity.getDbType());
+        List<String> statements = splitSqlStatements(dto.query(), entity.getDbType());
+        if (statements.isEmpty()) {
+            throw new BusinessException("Nenhum comando SQL válido encontrado.");
+        }
+
         long start = System.currentTimeMillis();
 
-        try (Connection conn = openConnection(resolvedUrl, entity.getUsername(), entity.getPassword(), Math.min(timeout, 15));
-             Statement stmt = conn.createStatement()) {
-            stmt.setQueryTimeout(timeout);
-            stmt.setMaxRows(maxRows);
+        try (Connection conn = openConnection(resolvedUrl, entity.getUsername(), entity.getPassword(), Math.min(timeout, 15))) {
+            boolean multiStatement = statements.size() > 1;
+            if (multiStatement) {
+                conn.setAutoCommit(false);
+            }
 
-            boolean hasResultSet = stmt.execute(sql);
-            long elapsed = System.currentTimeMillis() - start;
+            List<String> lastColumns = List.of();
+            List<Map<String, Object>> lastRows = List.of();
+            String lastQueryType = "UPDATE";
+            int totalAffected = 0;
+            int executedCount = 0;
 
-            if (hasResultSet) {
-                try (ResultSet rs = stmt.getResultSet()) {
-                    ResultSetMetaData meta = rs.getMetaData();
-                    int colCount = meta.getColumnCount();
-                    List<String> columns = new ArrayList<>(colCount);
-                    for (int i = 1; i <= colCount; i++) {
-                        String label = meta.getColumnLabel(i);
-                        columns.add((label != null && !label.isBlank()) ? label : meta.getColumnName(i));
-                    }
+            try (Statement stmt = conn.createStatement()) {
+                stmt.setQueryTimeout(timeout);
+                stmt.setMaxRows(maxRows);
 
-                    List<Map<String, Object>> rows = new ArrayList<>();
-                    while (rs.next()) {
-                        Map<String, Object> row = new LinkedHashMap<>();
-                        for (int i = 1; i <= colCount; i++) {
-                            Object val = rs.getObject(i);
-                            row.put(columns.get(i - 1), normalizeJdbcValue(val));
+                for (String sql : statements) {
+                    boolean hasResultSet = stmt.execute(sql);
+                    executedCount++;
+
+                    if (hasResultSet) {
+                        lastQueryType = "SELECT";
+                        try (ResultSet rs = stmt.getResultSet()) {
+                            ResultSetMetaData meta = rs.getMetaData();
+                            int colCount = meta.getColumnCount();
+                            List<String> columns = new ArrayList<>(colCount);
+                            for (int i = 1; i <= colCount; i++) {
+                                String label = meta.getColumnLabel(i);
+                                columns.add((label != null && !label.isBlank()) ? label : meta.getColumnName(i));
+                            }
+
+                            List<Map<String, Object>> rows = new ArrayList<>();
+                            while (rs.next()) {
+                                Map<String, Object> row = new LinkedHashMap<>();
+                                for (int i = 1; i <= colCount; i++) {
+                                    Object val = rs.getObject(i);
+                                    row.put(columns.get(i - 1), normalizeJdbcValue(val));
+                                }
+                                rows.add(row);
+                            }
+                            lastColumns = columns;
+                            lastRows = rows;
                         }
-                        rows.add(row);
+                    } else {
+                        int affected = Math.max(0, stmt.getUpdateCount());
+                        totalAffected += affected;
                     }
-
-                    return new DbQueryExecuteResponseDto(
-                            true,
-                            "SELECT",
-                            columns,
-                            rows,
-                            rows.size(),
-                            0,
-                            elapsed,
-                            rows.size() + " linha(s) retornada(s) em " + elapsed + "ms."
-                    );
                 }
+
+                if (multiStatement) {
+                    conn.commit();
+                }
+            } catch (Exception execEx) {
+                if (multiStatement) {
+                    try {
+                        conn.rollback();
+                    } catch (Exception ignored) {
+                    }
+                }
+                throw new BusinessException(
+                        "Erro no comando #" + (executedCount + 1) + " em '" + entity.getName() + "': " + execEx.getMessage()
+                );
+            }
+
+            long elapsed = System.currentTimeMillis() - start;
+            if ("SELECT".equals(lastQueryType)) {
+                String msg = multiStatement
+                        ? executedCount + " comando(s) executado(s). " + lastRows.size() + " linha(s) retornada(s) em " + elapsed + "ms."
+                        : lastRows.size() + " linha(s) retornada(s) em " + elapsed + "ms.";
+                return new DbQueryExecuteResponseDto(
+                        true,
+                        "SELECT",
+                        lastColumns,
+                        lastRows,
+                        lastRows.size(),
+                        totalAffected,
+                        elapsed,
+                        msg
+                );
             } else {
-                int affected = Math.max(0, stmt.getUpdateCount());
+                String msg = multiStatement
+                        ? executedCount + " comando(s) executado(s) com commit. " + totalAffected + " linha(s) afetada(s) em " + elapsed + "ms."
+                        : "Comando executado com sucesso. " + totalAffected + " linha(s) afetada(s) em " + elapsed + "ms.";
                 return new DbQueryExecuteResponseDto(
                         true,
                         "UPDATE",
                         List.of(),
                         List.of(),
                         0,
-                        affected,
+                        totalAffected,
                         elapsed,
-                        "Comando executado com sucesso. " + affected + " linha(s) afetada(s) em " + elapsed + "ms."
+                        msg
                 );
             }
+        } catch (BusinessException bx) {
+            throw bx;
         } catch (Exception ex) {
             throw new BusinessException("Erro ao executar SQL em '" + entity.getName() + "': " + ex.getMessage());
         }
+    }
+
+    private List<String> splitSqlStatements(String rawSql, String dbType) {
+        String trimmed = rawSql == null ? "" : rawSql.trim();
+        if (trimmed.isEmpty()) {
+            return List.of();
+        }
+        String upper = trimmed.toUpperCase(Locale.ROOT);
+        // Keep PL/SQL anonymous blocks intact (BEGIN ... END; / DECLARE ... END;)
+        if ("ORACLE".equals(dbType) && (upper.startsWith("BEGIN") || upper.startsWith("DECLARE"))) {
+            return List.of(trimmed);
+        }
+
+        List<String> result = new ArrayList<>();
+        StringBuilder current = new StringBuilder();
+        boolean inSingleQuote = false;
+        boolean inDoubleQuote = false;
+        boolean inLineComment = false;
+        boolean inBlockComment = false;
+
+        int len = trimmed.length();
+        for (int i = 0; i < len; i++) {
+            char c = trimmed.charAt(i);
+            char next = (i + 1 < len) ? trimmed.charAt(i + 1) : '\0';
+
+            if (inLineComment) {
+                if (c == '\n') {
+                    inLineComment = false;
+                    current.append(c);
+                }
+                continue;
+            }
+            if (inBlockComment) {
+                if (c == '*' && next == '/') {
+                    inBlockComment = false;
+                    i++;
+                }
+                continue;
+            }
+
+            if (!inSingleQuote && !inDoubleQuote) {
+                if (c == '-' && next == '-') {
+                    inLineComment = true;
+                    i++;
+                    continue;
+                }
+                if (c == '/' && next == '*') {
+                    inBlockComment = true;
+                    i++;
+                    continue;
+                }
+            }
+
+            if (c == '\'' && !inDoubleQuote) {
+                inSingleQuote = !inSingleQuote;
+                current.append(c);
+                continue;
+            }
+            if (c == '"' && !inSingleQuote) {
+                inDoubleQuote = !inDoubleQuote;
+                current.append(c);
+                continue;
+            }
+
+            if (c == ';' && !inSingleQuote && !inDoubleQuote) {
+                String candidate = current.toString().trim();
+                if (!candidate.isEmpty()) {
+                    result.add(sanitizeSql(candidate, dbType));
+                }
+                current.setLength(0);
+            } else {
+                current.append(c);
+            }
+        }
+
+        String tail = current.toString().trim();
+        if (!tail.isEmpty()) {
+            result.add(sanitizeSql(tail, dbType));
+        }
+        return result;
     }
 
     private Connection openConnection(String jdbcUrl, String username, String password, int loginTimeoutSec) throws Exception {
