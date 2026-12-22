@@ -71,7 +71,7 @@ import {
   WorkflowExecutionStatus,
 } from '../api/client';
 
-type NodeKind = 'log' | 'script' | 'http' | 'file' | 'if' | 'tibco' | 'db' | 'assert' | 'try_catch' | 'subflow' | 'step' | 'loop' | 'break';
+type NodeKind = 'log' | 'script' | 'http' | 'file' | 'if' | 'tibco' | 'db' | 'assert' | 'try_catch' | 'subflow' | 'step' | 'loop' | 'break' | 'delay';
 type LogMode = 'append' | 'overwrite';
 type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 type ScriptShell = 'auto' | 'bash' | 'powershell' | 'cmd';
@@ -239,6 +239,12 @@ interface BreakNodeData extends BaseNodeData {
   targetLoopId: string;
 }
 
+interface DelayNodeData extends BaseNodeData {
+  kind: 'delay';
+  duration: number;
+  unit: 'seconds' | 'milliseconds';
+}
+
 type FlowNodeData =
   | LogNodeData
   | ScriptNodeData
@@ -252,7 +258,8 @@ type FlowNodeData =
   | SubflowNodeData
   | StepNodeData
   | LoopNodeData
-  | BreakNodeData;
+  | BreakNodeData
+  | DelayNodeData;
 
 interface FlowEdge {
   id: string;
@@ -1061,7 +1068,17 @@ export function FlowSection() {
               y,
               targetLoopId: resolvedTargetLoopId,
             }
-          : kind === 'log'
+          : kind === 'delay'
+            ? {
+                id,
+                kind: 'delay',
+                label: t('node.delay.title'),
+                x,
+                y,
+                duration: 5,
+                unit: 'seconds',
+              }
+            : kind === 'log'
         ? {
             id,
             kind: 'log',
@@ -1460,6 +1477,7 @@ export function FlowSection() {
       | Partial<StepNodeData>
       | Partial<LoopNodeData>
       | Partial<BreakNodeData>
+      | Partial<DelayNodeData>
   ) => {
     setNodes((prev) =>
       prev.map((n) => (n.id === id ? ({ ...n, ...patch } as FlowNodeData) : n))
@@ -1934,6 +1952,32 @@ export function FlowSection() {
         try {
         if (node.kind === 'step') {
           accumulatedOutput += `\n--- [Step] ${node.label} ---\n`;
+          setConsoleLog(accumulatedOutput);
+          setNodeStates((prev) => ({ ...prev, [node.id]: 'succeeded' }));
+          activateOutgoing(node.id);
+          continue;
+        }
+
+        if (node.kind === 'delay') {
+          const unit = node.unit === 'milliseconds' ? 'milliseconds' : 'seconds';
+          const dur = Math.max(0, Number(node.duration) || 0);
+          const totalMs = unit === 'seconds' ? Math.round(dur * 1000) : Math.round(dur);
+          accumulatedOutput += `\n[Delay • ${node.label}] Aguardando ${dur} ${
+            unit === 'seconds' ? 'segundo(s)' : 'ms'
+          }...\n`;
+          setConsoleLog(accumulatedOutput);
+
+          const started = Date.now();
+          while (Date.now() - started < totalMs) {
+            if (cancelRequestedRef.current) {
+              if (isRoot) finalAuditStatus = 'CANCELLED';
+              return { ok: false, error: 'Execução cancelada durante Delay.', outputs: runtimeVars };
+            }
+            const remaining = totalMs - (Date.now() - started);
+            await new Promise((r) => setTimeout(r, Math.min(200, Math.max(10, remaining))));
+          }
+
+          accumulatedOutput += `→ Espera concluída (${totalMs}ms).\n`;
           setConsoleLog(accumulatedOutput);
           setNodeStates((prev) => ({ ...prev, [node.id]: 'succeeded' }));
           activateOutgoing(node.id);
@@ -3288,6 +3332,7 @@ export function FlowSection() {
                       { kind: 'if', title: t('node.if.title'), icon: <GitBranch size={13} /> },
                       { kind: 'loop', title: t('node.loop.title'), icon: <Repeat size={13} /> },
                       { kind: 'break', title: t('node.break.title'), icon: <LogOut size={13} /> },
+                      { kind: 'delay', title: t('node.delay.title'), icon: <Clock size={13} /> },
                       { kind: 'try_catch', title: t('node.try_catch.title'), icon: <ShieldAlert size={13} /> },
                       { kind: 'assert', title: t('node.assert.title'), icon: <ShieldCheck size={13} /> },
                       { kind: 'subflow', title: t('node.subflow.title'), icon: <Workflow size={13} /> },
@@ -3413,7 +3458,8 @@ export function FlowSection() {
                     kind === 'subflow' ||
                     kind === 'step' ||
                     kind === 'loop' ||
-                    kind === 'break'
+                    kind === 'break' ||
+                    kind === 'delay'
                   ) {
                     if (kind === 'break') {
                       setEditorError(
@@ -3501,6 +3547,9 @@ export function FlowSection() {
                           ? `Parar loop: ${tgt.loopName || tgt.label}`
                           : 'Parar loop atual (mais interno)';
                       }
+                      if (n.kind === 'delay') {
+                        return `Aguardar ${n.duration ?? 0} ${n.unit === 'milliseconds' ? 'ms' : 'segundo(s)'}`;
+                      }
                       if (n.kind === 'try_catch') {
                         return n.errorVariableName ? `erro → ${n.errorVariableName}` : 'Bloco protegido Try / Catch';
                       }
@@ -3511,6 +3560,7 @@ export function FlowSection() {
                       if (n.kind === 'step') return <Layers size={14} />;
                       if (n.kind === 'loop') return <Repeat size={14} />;
                       if (n.kind === 'break') return <LogOut size={14} />;
+                      if (n.kind === 'delay') return <Clock size={14} />;
                       if (n.kind === 'log') return <FileText size={14} />;
                       if (n.kind === 'http') return <Globe size={14} />;
                       if (n.kind === 'file') return <FolderOpen size={14} />;
@@ -3527,6 +3577,7 @@ export function FlowSection() {
                       { kind: 'step', label: t('node.step.title') },
                       { kind: 'loop', label: t('node.loop.title') },
                       { kind: 'break', label: t('node.break.title') },
+                      { kind: 'delay', label: t('node.delay.title') },
                       { kind: 'script', label: t('node.script.title') },
                       { kind: 'db', label: t('node.db.title') },
                       { kind: 'tibco', label: t('node.tibco.title') },
@@ -3976,6 +4027,7 @@ export function FlowSection() {
                     if (n.kind === 'step') return <Layers size={15} />;
                     if (n.kind === 'loop') return <Repeat size={15} />;
                     if (n.kind === 'break') return <LogOut size={15} />;
+                    if (n.kind === 'delay') return <Clock size={15} />;
                     if (n.kind === 'log') return <FileText size={15} />;
                     if (n.kind === 'http') return <Globe size={15} />;
                     if (n.kind === 'file') return <FolderOpen size={15} />;
@@ -3996,6 +4048,9 @@ export function FlowSection() {
                         | LoopNodeData
                         | undefined;
                       return tgt ? `Parar: ${tgt.loopName || tgt.label}` : 'Parar loop atual';
+                    }
+                    if (n.kind === 'delay') {
+                      return `Aguardar ${n.duration ?? 0} ${n.unit === 'milliseconds' ? 'ms' : 's'}`;
                     }
                     if (n.kind === 'log') return n.logPath || '(sem caminho)';
                     if (n.kind === 'script') return n.script.split('\n')[0] || '(sem comando)';
@@ -4802,7 +4857,45 @@ export function FlowSection() {
                             )}
                           </>
                         );
-                      })() : selectedNode.kind === 'log' ? (
+                      })() : selectedNode.kind === 'delay' ? (
+                        <>
+                          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                            <div className="sei-field">
+                              <label htmlFor="node-delay-duration">Tempo de Espera</label>
+                              <input
+                                id="node-delay-duration"
+                                className="sei-input"
+                                type="number"
+                                min={0}
+                                step="any"
+                                value={selectedNode.duration}
+                                onChange={(e) =>
+                                  updateNode(selectedNode.id, { duration: Math.max(0, Number(e.target.value) || 0) })
+                                }
+                              />
+                            </div>
+                            <div className="sei-field">
+                              <label htmlFor="node-delay-unit">Unidade</label>
+                              <select
+                                id="node-delay-unit"
+                                className="sei-select"
+                                value={selectedNode.unit}
+                                onChange={(e) =>
+                                  updateNode(selectedNode.id, {
+                                    unit: e.target.value as 'seconds' | 'milliseconds',
+                                  })
+                                }
+                              >
+                                <option value="seconds">Segundos (s)</option>
+                                <option value="milliseconds">Milissegundos (ms)</option>
+                              </select>
+                            </div>
+                          </div>
+                          <div style={{ fontSize: 11.5, color: '#64748b' }}>
+                            Pausa a execução pelo tempo configurado antes de seguir para o próximo nó. Pode ser interrompido a qualquer momento clicando em <strong>Stop</strong>.
+                          </div>
+                        </>
+                      ) : selectedNode.kind === 'log' ? (
                         <>
                           <div className="sei-field">
                             <label htmlFor="node-log-agent">API Agente (Opcional)</label>

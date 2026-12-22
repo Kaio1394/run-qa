@@ -1734,6 +1734,11 @@ body,
   color: #b91c1c;
 }
 
+.flow-node-icon--delay {
+  background: #fef3c7;
+  color: #b45309;
+}
+
 .flow-list-row--loop {
   background: #f0f9ff;
   border-color: #7dd3fc;

@@ -53,6 +53,9 @@ const TRANSLATIONS: Record<Language, Record<string, string>> = {
     'node.break.title': 'Break',
     'node.break.desc': 'Interromper Loop (somente dentro de Loop)',
     'node.break.type': 'Interrupção (Break)',
+    'node.delay.title': 'Delay',
+    'node.delay.desc': 'Aguardar tempo (segundos / ms)',
+    'node.delay.type': 'Espera (Delay)',
 
     // Node titles & descriptions
     'node.log.title': 'Log',
@@ -140,6 +143,9 @@ const TRANSLATIONS: Record<Language, Record<string, string>> = {
     'node.break.title': 'Break',
     'node.break.desc': 'Exit Loop (only inside a Loop)',
     'node.break.type': 'Break',
+    'node.delay.title': 'Delay',
+    'node.delay.desc': 'Wait for a duration (seconds / ms)',
+    'node.delay.type': 'Delay',
 
     // Node titles & descriptions
     'node.log.title': 'Log',
@@ -195,6 +201,7 @@ const DEFAULT_LABELS_BY_KIND: Record<string, string[]> = {
   step: ['Step'],
   loop: ['Loop'],
   break: ['Break'],
+  delay: ['Delay'],
 };
 
 interface I18nContextValue {
