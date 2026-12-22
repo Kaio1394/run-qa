@@ -723,33 +723,36 @@ def _send_via_tibrv_native(lib, service, network, daemon, prepared_messages, del
 
                 for tag_name, tag_info in item["tags"].items():
                     tag_str = str(tag_name).strip()
-                    if tag_str.isdigit() and 0 < int(tag_str) <= 65535:
-                        fname = None
-                        fid = c_uint16(int(tag_str))
-                    else:
-                        fname = tag_str.encode("utf-8")
-                        fid = c_uint16(0)
+                    is_numeric_id = tag_str.isdigit() and 0 < int(tag_str) <= 65535
+                    fid = c_uint16(int(tag_str)) if is_numeric_id else c_uint16(0)
                     ttype = str(tag_info.get("type") or "STRING").strip().upper()
                     tval = tag_info.get("value", "")
 
-                    if ttype in ("LONG", "I64"):
-                        num = int(str(tval).strip() or "0")
-                        rc = add_i64(msg, fname, c_int64(num), fid) if add_i64.__name__.endswith("Ex") else add_i64(msg, fname, c_int64(num))
-                    elif ttype in ("INT", "I32", "INTEGER"):
-                        num = int(str(tval).strip() or "0")
-                        rc = add_i32(msg, fname, c_int32(num), fid) if add_i32.__name__.endswith("Ex") else add_i32(msg, fname, c_int32(num))
-                    elif ttype in ("DOUBLE", "F64", "FLOAT"):
-                        num = float(str(tval).strip() or "0")
-                        rc = add_f64(msg, fname, c_double(num), fid) if add_f64.__name__.endswith("Ex") else add_f64(msg, fname, c_double(num))
-                    elif ttype in ("BOOL", "BOOLEAN"):
-                        bval = 1 if str(tval).strip().lower() in ("true", "1", "y", "yes", "s") else 0
-                        rc = add_bool(msg, fname, c_int(bval), fid) if add_bool.__name__.endswith("Ex") else add_bool(msg, fname, c_int(bval))
-                    elif ttype in ("OPAQUE", "BYTES"):
-                        raw_b = str(tval).encode("utf-8")
-                        rc = add_opaque(msg, fname, raw_b, c_uint32(len(raw_b)), fid) if add_opaque.__name__.endswith("Ex") else add_opaque(msg, fname, raw_b, c_uint32(len(raw_b)))
-                    else:
+                    def _call_add(fname_bytes):
+                        if ttype in ("LONG", "I64"):
+                            num = int(str(tval).strip() or "0")
+                            return add_i64(msg, fname_bytes, c_int64(num), fid) if add_i64.__name__.endswith("Ex") else add_i64(msg, fname_bytes, c_int64(num))
+                        if ttype in ("INT", "I32", "INTEGER"):
+                            num = int(str(tval).strip() or "0")
+                            return add_i32(msg, fname_bytes, c_int32(num), fid) if add_i32.__name__.endswith("Ex") else add_i32(msg, fname_bytes, c_int32(num))
+                        if ttype in ("DOUBLE", "F64", "FLOAT"):
+                            num = float(str(tval).strip() or "0")
+                            return add_f64(msg, fname_bytes, c_double(num), fid) if add_f64.__name__.endswith("Ex") else add_f64(msg, fname_bytes, c_double(num))
+                        if ttype in ("BOOL", "BOOLEAN"):
+                            bval = 1 if str(tval).strip().lower() in ("true", "1", "y", "yes", "s") else 0
+                            return add_bool(msg, fname_bytes, c_int(bval), fid) if add_bool.__name__.endswith("Ex") else add_bool(msg, fname_bytes, c_int(bval))
+                        if ttype in ("OPAQUE", "BYTES"):
+                            raw_b = str(tval).encode("utf-8")
+                            return add_opaque(msg, fname_bytes, raw_b, c_uint32(len(raw_b)), fid) if add_opaque.__name__.endswith("Ex") else add_opaque(msg, fname_bytes, raw_b, c_uint32(len(raw_b)))
                         raw_s = str(tval).encode("utf-8")
-                        rc = add_str(msg, fname, raw_s, fid) if add_str.__name__.endswith("Ex") else add_str(msg, fname, raw_s)
+                        return add_str(msg, fname_bytes, raw_s, fid) if add_str.__name__.endswith("Ex") else add_str(msg, fname_bytes, raw_s)
+
+                    if is_numeric_id:
+                        rc = _call_add(b"")
+                        if rc != 0:
+                            rc = _call_add(tag_str.encode("utf-8"))
+                    else:
+                        rc = _call_add(tag_str.encode("utf-8"))
 
                     if rc != 0:
                         raise RuntimeError("Erro ao adicionar tag %s (%s): %s" % (tag_name, ttype, _status_text(rc)))
