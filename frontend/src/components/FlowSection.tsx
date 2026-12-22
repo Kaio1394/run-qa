@@ -1,4 +1,4 @@
-import { ChangeEvent, DragEvent, MouseEvent, PointerEvent, useEffect, useRef, useState, WheelEvent } from 'react';
+import { ChangeEvent, DragEvent, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowDown,
@@ -20,12 +20,14 @@ import {
   GitBranch,
   Globe,
   GripVertical,
+  Layers,
   List,
   Play,
   Plus,
   Radio,
   RefreshCw,
   Save,
+  Search,
   ShieldAlert,
   ShieldCheck,
   Sliders,
@@ -66,7 +68,7 @@ import {
   WorkflowExecutionStatus,
 } from '../api/client';
 
-type NodeKind = 'log' | 'script' | 'http' | 'file' | 'if' | 'tibco' | 'db' | 'assert' | 'try_catch' | 'subflow';
+type NodeKind = 'log' | 'script' | 'http' | 'file' | 'if' | 'tibco' | 'db' | 'assert' | 'try_catch' | 'subflow' | 'step';
 type LogMode = 'append' | 'overwrite';
 type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 type ScriptShell = 'auto' | 'bash' | 'powershell' | 'cmd';
@@ -214,6 +216,11 @@ interface SubflowNodeData extends BaseNodeData {
   outputMappings?: Record<string, string>;
 }
 
+interface StepNodeData extends BaseNodeData {
+  kind: 'step';
+  description?: string;
+}
+
 type FlowNodeData =
   | LogNodeData
   | ScriptNodeData
@@ -224,7 +231,8 @@ type FlowNodeData =
   | DbNodeData
   | AssertNodeData
   | TryCatchNodeData
-  | SubflowNodeData;
+  | SubflowNodeData
+  | StepNodeData;
 
 interface FlowEdge {
   id: string;
@@ -251,8 +259,6 @@ interface StoredFlowGraph {
   variables: FlowVariable[];
 }
 
-const NODE_WIDTH = 250;
-const NODE_HEIGHT = 112;
 const DND_MIME = 'application/x-runqa-node-kind';
 
 function createId(): string {
@@ -421,11 +427,6 @@ function getIfConditions(node: IfNodeData): IfConditionRule[] {
   ];
 }
 
-function bezierPath(x1: number, y1: number, x2: number, y2: number): string {
-  const dx = Math.max(60, Math.abs(x2 - x1) * 0.5);
-  return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
-}
-
 function topologicalOrder(nodes: FlowNodeData[], edges: FlowEdge[]): FlowNodeData[] {
   const inDegree = new Map<string, number>();
   const adj = new Map<string, string[]>();
@@ -476,11 +477,25 @@ export function FlowSection() {
 
   // Editor modal/fullscreen state
   const [editorOpen, setEditorOpen] = useState(false);
-  const [editorViewMode, setEditorViewMode] = useState<'flowchart' | 'list'>('flowchart');
+  const [editorViewMode, setEditorViewMode] = useState<'flowchart' | 'list'>('list');
   const [collapsedBlocks, setCollapsedBlocks] = useState<Record<string, boolean>>({});
   const [branchInsertPicker, setBranchInsertPicker] = useState<{
     sourceId: string;
     handle: EdgeSourceHandle;
+  } | null>(null);
+  const [actionSearch, setActionSearch] = useState('');
+  const [expandedCats, setExpandedCats] = useState<Record<string, boolean>>({
+    step: true,
+    control: true,
+    database: true,
+    messaging: true,
+    system: true,
+    file: true,
+  });
+  const [draggingListNodeId, setDraggingListNodeId] = useState<string | null>(null);
+  const [listDropTarget, setListDropTarget] = useState<{
+    nodeId: string;
+    pos: 'before' | 'after';
   } | null>(null);
   const [currentWorkflowId, setCurrentWorkflowId] = useState<string | null>(null);
   const [workflowName, setWorkflowName] = useState('');
@@ -497,23 +512,6 @@ export function FlowSection() {
   const [newVarType, setNewVarType] = useState<VariableValueType>('string');
   const [newVarDefault, setNewVarDefault] = useState('');
   const [newVarDesc, setNewVarDesc] = useState('');
-  const [isDragOverCanvas, setIsDragOverCanvas] = useState(false);
-
-  // Free drag state for nodes inside canvas
-  const [draggingNode, setDraggingNode] = useState<{
-    id: string;
-    offsetX: number;
-    offsetY: number;
-  } | null>(null);
-
-  // Manual edge connection drag state
-  const [connectingFrom, setConnectingFrom] = useState<{
-    sourceId: string;
-    sourceHandle: EdgeSourceHandle;
-    mouseX: number;
-    mouseY: number;
-  } | null>(null);
-  const [hoverTargetNodeId, setHoverTargetNodeId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<{
     nodeId: string;
     x: number;
@@ -539,37 +537,7 @@ export function FlowSection() {
     };
   }, [contextMenu]);
 
-  const stageRef = useRef<HTMLDivElement | null>(null);
-  const viewportRef = useRef<HTMLDivElement | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
-
-  // Canvas Zoom & Pan state (infinite translate + scale like n8n)
-  const [zoom, setZoom] = useState(1);
-  const [pan, setPan] = useState({ x: 0, y: 0 });
-  const [panning, setPanning] = useState<{
-    startX: number;
-    startY: number;
-    originPanX: number;
-    originPanY: number;
-  } | null>(null);
-
-  useEffect(() => {
-    if (!panning) return;
-    const onMove = (e: globalThis.PointerEvent) => {
-      const dx = e.clientX - panning.startX;
-      const dy = e.clientY - panning.startY;
-      setPan({ x: panning.originPanX + dx, y: panning.originPanY + dy });
-    };
-    const onUp = () => setPanning(null);
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-    window.addEventListener('pointercancel', onUp);
-    return () => {
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', onUp);
-    };
-  }, [panning]);
 
   // Agents & execution state
   const [agents, setAgents] = useState<AgentApiDto[]>([]);
@@ -646,8 +614,6 @@ export function FlowSection() {
     setCapturedOutputs({});
     setExpandedVarIds({});
     setAddingVariable(false);
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
     setNodeStates({});
     setConsoleLog('');
     setLastExecution(null);
@@ -669,8 +635,6 @@ export function FlowSection() {
     setCapturedOutputs({});
     setExpandedVarIds({});
     setAddingVariable(false);
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
     setNodeStates({});
     setConsoleLog('');
     setLastExecution(null);
@@ -756,8 +720,6 @@ export function FlowSection() {
       setCapturedOutputs({});
       setExpandedVarIds({});
       setAddingVariable(false);
-      setZoom(1);
-      setPan({ x: 0, y: 0 });
       setNodeStates({});
       setConsoleLog('');
       setLastExecution(null);
@@ -769,61 +731,6 @@ export function FlowSection() {
       setEditorOpen(true);
     } catch {
       setListError('Arquivo JSON inválido. Selecione um arquivo exportado do Run-QA.');
-    }
-  };
-
-  const getStageCoords = (clientX: number, clientY: number) => {
-    const stage = stageRef.current;
-    if (!stage) return { x: 100, y: 100 };
-    const rect = stage.getBoundingClientRect();
-    return {
-      x: Math.round((clientX - rect.left) / zoom),
-      y: Math.round((clientY - rect.top) / zoom),
-    };
-  };
-
-  const applyZoom = (nextZoomRaw: number, focalClientX?: number, focalClientY?: number) => {
-    const nextZoom = Math.min(2.5, Math.max(0.2, Number(nextZoomRaw.toFixed(2))));
-    const vp = viewportRef.current;
-    if (vp && focalClientX !== undefined && focalClientY !== undefined) {
-      const vpRect = vp.getBoundingClientRect();
-      const offsetX = focalClientX - vpRect.left;
-      const offsetY = focalClientY - vpRect.top;
-      const stageX = (offsetX - pan.x) / zoom;
-      const stageY = (offsetY - pan.y) / zoom;
-      setZoom(nextZoom);
-      setPan({
-        x: Math.round(offsetX - stageX * nextZoom),
-        y: Math.round(offsetY - stageY * nextZoom),
-      });
-    } else {
-      setZoom(nextZoom);
-    }
-  };
-
-  const handleViewportWheel = (e: WheelEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.1 : 0.9;
-    applyZoom(zoom * factor, e.clientX, e.clientY);
-  };
-
-  const handleViewportPointerDown = (e: PointerEvent<HTMLDivElement>) => {
-    // Middle-click (scroll click, with or without Ctrl) or Ctrl + Left-click pans the workspace
-    if (e.button === 1 || (e.ctrlKey && e.button === 0)) {
-      e.preventDefault();
-      setPanning({
-        startX: e.clientX,
-        startY: e.clientY,
-        originPanX: pan.x,
-        originPanY: pan.y,
-      });
-    }
-  };
-
-  const handleViewportMouseDown = (e: MouseEvent<HTMLDivElement>) => {
-    // Prevent native browser middle-click autoscroll icon
-    if (e.button === 1) {
-      e.preventDefault();
     }
   };
 
@@ -877,6 +784,15 @@ export function FlowSection() {
                 overwrite: true,
                 outputVariableName: '',
               }
+            : kind === 'step'
+              ? {
+                  id,
+                  kind: 'step',
+                  label: t('node.step.title'),
+                  x,
+                  y,
+                  description: '',
+                }
             : kind === 'subflow'
               ? {
                   id,
@@ -1015,10 +931,99 @@ export function FlowSection() {
           { id: createId(), source: fallbackLeaf.id, target: id, sourceHandle: 'default' },
         ]);
       }
+    } else if (editorViewMode === 'flowchart' && nodes.length > 0) {
+      const selected = nodes.find((n) => n.id === selectedNodeId);
+      const hasOutgoing = (nid: string) => edges.some((e) => e.source === nid);
+      const fallbackLeaf =
+        selected && selected.kind !== 'if' && selected.kind !== 'try_catch' && !hasOutgoing(selected.id)
+          ? selected
+          : [...nodes]
+              .reverse()
+              .find((n) => n.kind !== 'if' && n.kind !== 'try_catch' && !hasOutgoing(n.id));
+      if (fallbackLeaf) {
+        setEdges((prev) => [
+          ...prev,
+          { id: createId(), source: fallbackLeaf.id, target: id, sourceHandle: 'default' },
+        ]);
+      }
     }
     setSelectedNodeId(id);
     setInspectorTab('node');
     setEditorError(null);
+  };
+
+  const moveListNodeTo = (draggedId: string, targetId: string, pos: 'before' | 'after') => {
+    if (draggedId === targetId) return;
+    const draggedNode = nodes.find((n) => n.id === draggedId);
+    const targetNode = nodes.find((n) => n.id === targetId);
+    if (!draggedNode || !targetNode) return;
+    const isDescendant = (ancestorId: string, candidateId: string): boolean => {
+      const seen = new Set<string>();
+      const q = [ancestorId];
+      while (q.length > 0) {
+        const c = q.shift()!;
+        if (seen.has(c)) continue;
+        seen.add(c);
+        for (const e of edges) {
+          if (e.source === c) {
+            if (e.target === candidateId) return true;
+            if (!seen.has(e.target)) q.push(e.target);
+          }
+        }
+      }
+      return false;
+    };
+    if (isDescendant(draggedId, targetId)) return;
+
+    setEdges((prev) => {
+      const oldIncoming = prev.filter((e) => e.target === draggedId);
+      const oldDefaultOutgoing = prev.filter(
+        (e) => e.source === draggedId && (e.sourceHandle ?? 'default') === 'default'
+      );
+      let next = prev.filter(
+        (e) =>
+          e.target !== draggedId &&
+          !(e.source === draggedId && (e.sourceHandle ?? 'default') === 'default')
+      );
+
+      if (oldIncoming.length === 1 && oldDefaultOutgoing.length === 1) {
+        const inc = oldIncoming[0];
+        const out = oldDefaultOutgoing[0];
+        if (inc.source !== out.target) {
+          next.push({
+            id: createId(),
+            source: inc.source,
+            target: out.target,
+            sourceHandle: inc.sourceHandle ?? 'default',
+          });
+        }
+      }
+
+      if (pos === 'before') {
+        next = next.map((e) => (e.target === targetId ? { ...e, target: draggedId } : e));
+        next.push({
+          id: createId(),
+          source: draggedId,
+          target: targetId,
+          sourceHandle: 'default',
+        });
+      } else {
+        const handle: EdgeSourceHandle = 'default';
+        next = next.map((e) =>
+          e.source === targetId && (e.sourceHandle ?? 'default') === handle
+            ? { ...e, source: draggedId, sourceHandle: 'default' }
+            : e
+        );
+        next.push({
+          id: createId(),
+          source: targetId,
+          target: draggedId,
+          sourceHandle: handle,
+        });
+      }
+
+      return next;
+    });
   };
 
   const moveSequentialNode = (nodeId: string, direction: 'up' | 'down') => {
@@ -1111,10 +1116,6 @@ export function FlowSection() {
     if (selectedNodeId === id) setSelectedNodeId(null);
   };
 
-  const removeEdge = (edgeId: string) => {
-    setEdges((prev) => prev.filter((e) => e.id !== edgeId));
-  };
-
   const updateNode = (
     id: string,
     patch:
@@ -1128,6 +1129,7 @@ export function FlowSection() {
       | Partial<AssertNodeData>
       | Partial<TryCatchNodeData>
       | Partial<SubflowNodeData>
+      | Partial<StepNodeData>
   ) => {
     setNodes((prev) =>
       prev.map((n) => (n.id === id ? ({ ...n, ...patch } as FlowNodeData) : n))
@@ -1190,119 +1192,11 @@ export function FlowSection() {
     });
   };
 
-  // Palette Drag & Drop onto canvas
+  // Palette Drag & Drop onto List/Flow
   const handlePaletteDragStart = (e: DragEvent<HTMLDivElement>, kind: NodeKind) => {
     e.dataTransfer.setData(DND_MIME, kind);
     e.dataTransfer.setData('text/plain', kind);
     e.dataTransfer.effectAllowed = 'copy';
-  };
-
-  const handleCanvasDragOver = (e: DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    e.dataTransfer.dropEffect = 'copy';
-    if (!isDragOverCanvas) setIsDragOverCanvas(true);
-  };
-
-  const handleCanvasDragLeave = (e: DragEvent<HTMLDivElement>) => {
-    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-      setIsDragOverCanvas(false);
-    }
-  };
-
-  const handleCanvasDrop = (e: DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    setIsDragOverCanvas(false);
-    const kind = (e.dataTransfer.getData(DND_MIME) || e.dataTransfer.getData('text/plain')) as NodeKind;
-    if (
-      kind === 'log' ||
-      kind === 'script' ||
-      kind === 'http' ||
-      kind === 'file' ||
-      kind === 'if' ||
-      kind === 'tibco' ||
-      kind === 'db' ||
-      kind === 'assert' ||
-      kind === 'try_catch' ||
-      kind === 'subflow'
-    ) {
-      const coords = getStageCoords(e.clientX, e.clientY);
-      addNodeAt(kind, Math.round(coords.x - NODE_WIDTH / 2), Math.round(coords.y - NODE_HEIGHT / 2));
-    }
-  };
-
-  // Free node movement inside stage
-  const handleNodePointerDown = (e: PointerEvent<HTMLDivElement>, node: FlowNodeData) => {
-    if (e.button === 1 || e.ctrlKey) return;
-    if ((e.target as HTMLElement).closest('button')) return;
-    e.stopPropagation();
-    setSelectedNodeId(node.id);
-    if (running) return;
-    const coords = getStageCoords(e.clientX, e.clientY);
-    setDraggingNode({
-      id: node.id,
-      offsetX: coords.x - node.x,
-      offsetY: coords.y - node.y,
-    });
-  };
-
-  // Manual edge connection start (from output port)
-  const handleOutputPortPointerDown = (
-    e: PointerEvent<HTMLButtonElement>,
-    sourceId: string,
-    sourceHandle: EdgeSourceHandle = 'default'
-  ) => {
-    e.stopPropagation();
-    if (running) return;
-    const coords = getStageCoords(e.clientX, e.clientY);
-    setConnectingFrom({ sourceId, sourceHandle, mouseX: coords.x, mouseY: coords.y });
-  };
-
-  const handleStagePointerMove = (e: PointerEvent<HTMLDivElement>) => {
-    if (draggingNode) {
-      const coords = getStageCoords(e.clientX, e.clientY);
-      const nextX = Math.round(coords.x - draggingNode.offsetX);
-      const nextY = Math.round(coords.y - draggingNode.offsetY);
-      setNodes((prev) =>
-        prev.map((n) => (n.id === draggingNode.id ? { ...n, x: nextX, y: nextY } : n))
-      );
-      return;
-    }
-
-    if (connectingFrom) {
-      const coords = getStageCoords(e.clientX, e.clientY);
-      setConnectingFrom((prev) => (prev ? { ...prev, mouseX: coords.x, mouseY: coords.y } : null));
-    }
-  };
-
-  const completeConnection = (targetId: string) => {
-    if (!connectingFrom) return;
-    const { sourceId, sourceHandle } = connectingFrom;
-    if (sourceId !== targetId) {
-      setEdges((prev) => {
-        const exists = prev.some(
-          (ed) =>
-            ed.source === sourceId &&
-            ed.target === targetId &&
-            (ed.sourceHandle ?? 'default') === sourceHandle
-        );
-        if (exists) return prev;
-        return [...prev, { id: createId(), source: sourceId, target: targetId, sourceHandle }];
-      });
-    }
-    setConnectingFrom(null);
-    setHoverTargetNodeId(null);
-  };
-
-  const handleStagePointerUp = () => {
-    if (draggingNode) setDraggingNode(null);
-    if (connectingFrom) {
-      if (hoverTargetNodeId && hoverTargetNodeId !== connectingFrom.sourceId) {
-        completeConnection(hoverTargetNodeId);
-      } else {
-        setConnectingFrom(null);
-        setHoverTargetNodeId(null);
-      }
-    }
   };
 
   // Save workflow to backend
@@ -1387,6 +1281,7 @@ export function FlowSection() {
           n.kind === 'assert' ||
           n.kind === 'try_catch' ||
           n.kind === 'subflow' ||
+          n.kind === 'step' ||
           (n.kind === 'log' && Boolean(n.message?.trim())))
     );
     if (!hasRunnableWork) {
@@ -1699,6 +1594,14 @@ export function FlowSection() {
         setNodeStates((prev) => ({ ...prev, [node.id]: 'running' }));
 
         try {
+        if (node.kind === 'step') {
+          accumulatedOutput += `\n--- [Step] ${node.label} ---\n`;
+          setConsoleLog(accumulatedOutput);
+          setNodeStates((prev) => ({ ...prev, [node.id]: 'succeeded' }));
+          activateOutgoing(node.id);
+          continue;
+        }
+
         if (node.kind === 'subflow') {
           if (depth >= 10) {
             throw new Error('Limite máximo de aninhamento de subfluxos (10) atingido.');
@@ -2869,260 +2772,143 @@ export function FlowSection() {
 
           {/* Corpo 3 colunas: Menu Interno de Nós + Canvas Livre Grande + Inspector */}
           <div className="flow-editor-workspace">
-            {/* Menu Interno de Nós */}
-            <aside className="flow-palette">
-              <h2 className="sei-card-title">{t('flow.palette.title')}</h2>
-              <p className="flow-palette-hint">{t('flow.palette.hint')}</p>
-
-              <div
-                className="flow-palette-item"
-                draggable={!running}
-                onDragStart={(e) => handlePaletteDragStart(e, 'log')}
-              >
-                <GripVertical size={15} color="#94a3b8" />
-                <div className="flow-node-icon flow-node-icon--log">
-                  <FileText size={15} />
-                </div>
-                <div className="flow-palette-item-info">
-                  <div className="flow-palette-item-title">{t('node.log.title')}</div>
-                  <div className="flow-palette-item-desc">{t('node.log.desc')}</div>
-                </div>
-                <button
-                  type="button"
-                  className="sei-btn sei-btn-secondary sei-btn-sm"
-                  style={{ padding: '4px 6px' }}
-                  onClick={() => addNodeAt('log', 80 + nodes.length * 40, 110 + nodes.length * 30)}
-                  disabled={running}
-                  title={t('node.log.title')}
-                >
-                  <Plus size={13} />
-                </button>
+            {/* Painel Esquerdo: Actions estilo Automation Anywhere (Busca + Categorias) */}
+            <aside className="flow-palette" style={{ padding: '12px 10px' }}>
+              <div style={{ fontWeight: 700, fontSize: 13.5, color: '#0f172a', marginBottom: 8 }}>
+                {t('flow.actions.title')}
               </div>
 
-              <div
-                className="flow-palette-item"
-                draggable={!running}
-                onDragStart={(e) => handlePaletteDragStart(e, 'script')}
-              >
-                <GripVertical size={15} color="#94a3b8" />
-                <div className="flow-node-icon flow-node-icon--script">
-                  <Terminal size={15} />
-                </div>
-                <div className="flow-palette-item-info">
-                  <div className="flow-palette-item-title">{t('node.script.title')}</div>
-                  <div className="flow-palette-item-desc">{t('node.script.desc')}</div>
-                </div>
-                <button
-                  type="button"
-                  className="sei-btn sei-btn-secondary sei-btn-sm"
-                  style={{ padding: '4px 6px' }}
-                  onClick={() => addNodeAt('script', 400 + nodes.length * 40, 110 + nodes.length * 30)}
-                  disabled={running}
-                  title={t('node.script.title')}
-                >
-                  <Plus size={13} />
-                </button>
+              <div style={{ position: 'relative', marginBottom: 10 }}>
+                <Search
+                  size={13}
+                  color="#64748b"
+                  style={{ position: 'absolute', left: 9, top: '50%', transform: 'translateY(-50%)' }}
+                />
+                <input
+                  type="text"
+                  className="aa-actions-search"
+                  value={actionSearch}
+                  onChange={(e) => setActionSearch(e.target.value)}
+                  placeholder={t('flow.actions.search')}
+                />
               </div>
 
-              <div
-                className="flow-palette-item"
-                draggable={!running}
-                onDragStart={(e) => handlePaletteDragStart(e, 'file')}
-              >
-                <GripVertical size={15} color="#94a3b8" />
-                <div className="flow-node-icon flow-node-icon--file">
-                  <FolderOpen size={15} />
-                </div>
-                <div className="flow-palette-item-info">
-                  <div className="flow-palette-item-title">{t('node.file.title')}</div>
-                  <div className="flow-palette-item-desc">{t('node.file.desc')}</div>
-                </div>
-                <button
-                  type="button"
-                  className="sei-btn sei-btn-secondary sei-btn-sm"
-                  style={{ padding: '4px 6px' }}
-                  onClick={() => addNodeAt('file', 220 + nodes.length * 40, 260 + nodes.length * 30)}
-                  disabled={running}
-                  title={t('node.file.title')}
-                >
-                  <Plus size={13} />
-                </button>
-              </div>
+              {(() => {
+                const actionCategories: Array<{
+                  id: string;
+                  label: string;
+                  items: Array<{ kind: NodeKind; title: string; icon: JSX.Element }>;
+                }> = [
+                  {
+                    id: 'step',
+                    label: 'Step',
+                    items: [{ kind: 'step', title: t('node.step.title'), icon: <Layers size={13} /> }],
+                  },
+                  {
+                    id: 'control',
+                    label: 'Control / Flow',
+                    items: [
+                      { kind: 'if', title: t('node.if.title'), icon: <GitBranch size={13} /> },
+                      { kind: 'try_catch', title: t('node.try_catch.title'), icon: <ShieldAlert size={13} /> },
+                      { kind: 'assert', title: t('node.assert.title'), icon: <ShieldCheck size={13} /> },
+                      { kind: 'subflow', title: t('node.subflow.title'), icon: <Workflow size={13} /> },
+                    ],
+                  },
+                  {
+                    id: 'database',
+                    label: 'Database',
+                    items: [{ kind: 'db', title: t('node.db.title'), icon: <Database size={13} /> }],
+                  },
+                  {
+                    id: 'messaging',
+                    label: 'Messaging (TIBCO)',
+                    items: [{ kind: 'tibco', title: t('node.tibco.title'), icon: <Radio size={13} /> }],
+                  },
+                  {
+                    id: 'system',
+                    label: 'System / API',
+                    items: [
+                      { kind: 'script', title: t('node.script.title'), icon: <Terminal size={13} /> },
+                      { kind: 'http', title: t('node.http.title'), icon: <Globe size={13} /> },
+                      { kind: 'log', title: t('node.log.title'), icon: <FileText size={13} /> },
+                    ],
+                  },
+                  {
+                    id: 'file',
+                    label: 'File',
+                    items: [{ kind: 'file', title: t('node.file.title'), icon: <FolderOpen size={13} /> }],
+                  },
+                ];
 
-              <div
-                className="flow-palette-item"
-                draggable={!running}
-                onDragStart={(e) => handlePaletteDragStart(e, 'http')}
-              >
-                <GripVertical size={15} color="#94a3b8" />
-                <div className="flow-node-icon flow-node-icon--http">
-                  <Globe size={15} />
-                </div>
-                <div className="flow-palette-item-info">
-                  <div className="flow-palette-item-title">{t('node.http.title')}</div>
-                  <div className="flow-palette-item-desc">{t('node.http.desc')}</div>
-                </div>
-                <button
-                  type="button"
-                  className="sei-btn sei-btn-secondary sei-btn-sm"
-                  style={{ padding: '4px 6px' }}
-                  onClick={() => addNodeAt('http', 260 + nodes.length * 40, 220 + nodes.length * 30)}
-                  disabled={running}
-                  title={t('node.http.title')}
-                >
-                  <Plus size={13} />
-                </button>
-              </div>
+                const q = actionSearch.trim().toLowerCase();
 
-              <div
-                className="flow-palette-item"
-                draggable={!running}
-                onDragStart={(e) => handlePaletteDragStart(e, 'db')}
-              >
-                <GripVertical size={15} color="#94a3b8" />
-                <div className="flow-node-icon flow-node-icon--db">
-                  <Database size={15} />
-                </div>
-                <div className="flow-palette-item-info">
-                  <div className="flow-palette-item-title">{t('node.db.title')}</div>
-                  <div className="flow-palette-item-desc">{t('node.db.desc')}</div>
-                </div>
-                <button
-                  type="button"
-                  className="sei-btn sei-btn-secondary sei-btn-sm"
-                  style={{ padding: '4px 6px' }}
-                  onClick={() => addNodeAt('db', 260 + nodes.length * 40, 260 + nodes.length * 30)}
-                  disabled={running}
-                  title={t('node.db.title')}
-                >
-                  <Plus size={13} />
-                </button>
-              </div>
+                return (
+                  <div style={{ overflowY: 'auto', flex: 1 }}>
+                    {actionCategories.map((cat) => {
+                      const filtered = q
+                        ? cat.items.filter(
+                            (it) =>
+                              it.title.toLowerCase().includes(q) ||
+                              cat.label.toLowerCase().includes(q) ||
+                              it.kind.toLowerCase().includes(q)
+                          )
+                        : cat.items;
+                      if (filtered.length === 0) return null;
+                      const isOpen = q ? true : Boolean(expandedCats[cat.id]);
 
-              <div
-                className="flow-palette-item"
-                draggable={!running}
-                onDragStart={(e) => handlePaletteDragStart(e, 'tibco')}
-              >
-                <GripVertical size={15} color="#94a3b8" />
-                <div className="flow-node-icon flow-node-icon--tibco">
-                  <Radio size={15} />
-                </div>
-                <div className="flow-palette-item-info">
-                  <div className="flow-palette-item-title">{t('node.tibco.title')}</div>
-                  <div className="flow-palette-item-desc">{t('node.tibco.desc')}</div>
-                </div>
-                <button
-                  type="button"
-                  className="sei-btn sei-btn-secondary sei-btn-sm"
-                  style={{ padding: '4px 6px' }}
-                  onClick={() => addNodeAt('tibco', 260 + nodes.length * 40, 240 + nodes.length * 30)}
-                  disabled={running}
-                  title={t('node.tibco.title')}
-                >
-                  <Plus size={13} />
-                </button>
-              </div>
+                      return (
+                        <div key={cat.id} className="aa-cat-group">
+                          <button
+                            type="button"
+                            className="aa-cat-header"
+                            onClick={() =>
+                              setExpandedCats((prev) => ({ ...prev, [cat.id]: !prev[cat.id] }))
+                            }
+                          >
+                            <span>{cat.label}</span>
+                            {isOpen ? (
+                              <ChevronUp size={14} color="#64748b" />
+                            ) : (
+                              <ChevronDown size={14} color="#64748b" />
+                            )}
+                          </button>
 
-              <div
-                className="flow-palette-item"
-                draggable={!running}
-                onDragStart={(e) => handlePaletteDragStart(e, 'assert')}
-              >
-                <GripVertical size={15} color="#94a3b8" />
-                <div className="flow-node-icon flow-node-icon--assert">
-                  <ShieldCheck size={15} />
-                </div>
-                <div className="flow-palette-item-info">
-                  <div className="flow-palette-item-title">{t('node.assert.title')}</div>
-                  <div className="flow-palette-item-desc">{t('node.assert.desc')}</div>
-                </div>
-                <button
-                  type="button"
-                  className="sei-btn sei-btn-secondary sei-btn-sm"
-                  style={{ padding: '4px 6px' }}
-                  onClick={() => addNodeAt('assert', 280 + nodes.length * 40, 220 + nodes.length * 30)}
-                  disabled={running}
-                  title={t('node.assert.title')}
-                >
-                  <Plus size={13} />
-                </button>
-              </div>
-
-              <div
-                className="flow-palette-item"
-                draggable={!running}
-                onDragStart={(e) => handlePaletteDragStart(e, 'subflow')}
-              >
-                <GripVertical size={15} color="#94a3b8" />
-                <div className="flow-node-icon flow-node-icon--subflow">
-                  <Workflow size={15} />
-                </div>
-                <div className="flow-palette-item-info">
-                  <div className="flow-palette-item-title">{t('node.subflow.title')}</div>
-                  <div className="flow-palette-item-desc">{t('node.subflow.desc')}</div>
-                </div>
-                <button
-                  type="button"
-                  className="sei-btn sei-btn-secondary sei-btn-sm"
-                  style={{ padding: '4px 6px' }}
-                  onClick={() => addNodeAt('subflow', 240 + nodes.length * 40, 220 + nodes.length * 30)}
-                  disabled={running}
-                  title={t('node.subflow.title')}
-                >
-                  <Plus size={13} />
-                </button>
-              </div>
-
-              <div
-                className="flow-palette-item"
-                draggable={!running}
-                onDragStart={(e) => handlePaletteDragStart(e, 'try_catch')}
-              >
-                <GripVertical size={15} color="#94a3b8" />
-                <div className="flow-node-icon flow-node-icon--try_catch">
-                  <ShieldAlert size={15} />
-                </div>
-                <div className="flow-palette-item-info">
-                  <div className="flow-palette-item-title">{t('node.try_catch.title')}</div>
-                  <div className="flow-palette-item-desc">{t('node.try_catch.desc')}</div>
-                </div>
-                <button
-                  type="button"
-                  className="sei-btn sei-btn-secondary sei-btn-sm"
-                  style={{ padding: '4px 6px' }}
-                  onClick={() => addNodeAt('try_catch', 240 + nodes.length * 40, 200 + nodes.length * 30)}
-                  disabled={running}
-                  title={t('node.try_catch.title')}
-                >
-                  <Plus size={13} />
-                </button>
-              </div>
-
-              <div
-                className="flow-palette-item"
-                draggable={!running}
-                onDragStart={(e) => handlePaletteDragStart(e, 'if')}
-              >
-                <GripVertical size={15} color="#94a3b8" />
-                <div className="flow-node-icon flow-node-icon--if">
-                  <GitBranch size={15} />
-                </div>
-                <div className="flow-palette-item-info">
-                  <div className="flow-palette-item-title">{t('node.if.title')}</div>
-                  <div className="flow-palette-item-desc">{t('node.if.desc')}</div>
-                </div>
-                <button
-                  type="button"
-                  className="sei-btn sei-btn-secondary sei-btn-sm"
-                  style={{ padding: '4px 6px' }}
-                  onClick={() => addNodeAt('if', 300 + nodes.length * 40, 180 + nodes.length * 30)}
-                  disabled={running}
-                  title="Adicionar nó IF"
-                >
-                  <Plus size={13} />
-                </button>
-              </div>
+                          {isOpen && (
+                            <div className="aa-cat-items">
+                              {filtered.map((it) => (
+                                <div
+                                  key={it.kind}
+                                  className="aa-action-row"
+                                  draggable={!running}
+                                  onDragStart={(e) => {
+                                    setDraggingListNodeId(null);
+                                    handlePaletteDragStart(e, it.kind);
+                                  }}
+                                  onClick={() => {
+                                    if (!running) {
+                                      addNodeAt(it.kind, 120 + nodes.length * 40, 140 + nodes.length * 30);
+                                    }
+                                  }}
+                                  title={`Adicionar ou arrastar ${it.title}`}
+                                >
+                                  <div
+                                    className={`flow-node-icon flow-node-icon--${it.kind}`}
+                                    style={{ width: 24, height: 24 }}
+                                  >
+                                    {it.icon}
+                                  </div>
+                                  <span style={{ flex: 1, fontWeight: 500 }}>{it.title}</span>
+                                  <Plus size={13} color="#64748b" />
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
             </aside>
 
             {/* Canvas Livre Grande OU Visão em Lista (estilo Automation Anywhere) */}
@@ -3205,6 +2991,9 @@ export function FlowSection() {
                           ? `${rules.length} condições (${n.combinator ?? 'AND'})`
                           : `${IF_CONDITION_LABELS[rules[0].conditionType]} (${rules[0].leftValue || '...'})`;
                       }
+                      if (n.kind === 'step') {
+                        return n.description || 'Agrupador de passos';
+                      }
                       if (n.kind === 'try_catch') {
                         return n.errorVariableName ? `erro → ${n.errorVariableName}` : 'Bloco protegido Try / Catch';
                       }
@@ -3212,6 +3001,7 @@ export function FlowSection() {
                     };
 
                     const getNodeIcon = (n: FlowNodeData) => {
+                      if (n.kind === 'step') return <Layers size={14} />;
                       if (n.kind === 'log') return <FileText size={14} />;
                       if (n.kind === 'http') return <Globe size={14} />;
                       if (n.kind === 'file') return <FolderOpen size={14} />;
@@ -3225,6 +3015,7 @@ export function FlowSection() {
                     };
 
                     const quickKinds: Array<{ kind: NodeKind; label: string }> = [
+                      { kind: 'step', label: t('node.step.title') },
                       { kind: 'script', label: t('node.script.title') },
                       { kind: 'db', label: t('node.db.title') },
                       { kind: 'tibco', label: t('node.tibco.title') },
@@ -3239,7 +3030,7 @@ export function FlowSection() {
 
                     const renderBranchSection = (
                       parentNode: FlowNodeData,
-                      handle: 'true' | 'false',
+                      handle: EdgeSourceHandle,
                       label: string
                     ) => {
                       const branchKey = `${parentNode.id}:${handle}`;
@@ -3250,11 +3041,70 @@ export function FlowSection() {
                         .filter((x): x is FlowNodeData => Boolean(x));
                       const pickerOpen =
                         branchInsertPicker?.sourceId === parentNode.id && branchInsertPicker.handle === handle;
+                      const branchColor =
+                        handle === 'true' ? '#15803d' : handle === 'false' ? '#b91c1c' : '#334155';
+                      const branchCls =
+                        handle === 'true'
+                          ? 'flow-list-branch--true'
+                          : handle === 'false'
+                            ? 'flow-list-branch--false'
+                            : 'flow-list-branch--step';
 
                       return (
                         <div
                           key={branchKey}
-                          className={`flow-list-branch flow-list-branch--${handle}`}
+                          className={`flow-list-branch ${branchCls}`}
+                          onDragOver={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                          }}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            if (draggingListNodeId && draggingListNodeId !== parentNode.id) {
+                              if (starts.length > 0) {
+                                moveListNodeTo(draggingListNodeId, starts[starts.length - 1].id, 'after');
+                              } else {
+                                const dId = draggingListNodeId;
+                                setEdges((prev) => {
+                                  const oldIn = prev.filter((ed) => ed.target === dId);
+                                  const oldOut = prev.filter(
+                                    (ed) => ed.source === dId && (ed.sourceHandle ?? 'default') === 'default'
+                                  );
+                                  const next = prev.filter(
+                                    (ed) =>
+                                      ed.target !== dId &&
+                                      !(ed.source === dId && (ed.sourceHandle ?? 'default') === 'default')
+                                  );
+                                  if (oldIn.length === 1 && oldOut.length === 1 && oldIn[0].source !== oldOut[0].target) {
+                                    next.push({
+                                      id: createId(),
+                                      source: oldIn[0].source,
+                                      target: oldOut[0].target,
+                                      sourceHandle: oldIn[0].sourceHandle ?? 'default',
+                                    });
+                                  }
+                                  next.push({
+                                    id: createId(),
+                                    source: parentNode.id,
+                                    target: dId,
+                                    sourceHandle: handle,
+                                  });
+                                  return next;
+                                });
+                              }
+                              setDraggingListNodeId(null);
+                              setListDropTarget(null);
+                              return;
+                            }
+                            const kind = (e.dataTransfer.getData(DND_MIME) || e.dataTransfer.getData('text/plain')) as NodeKind;
+                            if (kind && !kind.startsWith('node:')) {
+                              addNodeAt(kind, parentNode.x + 280, parentNode.y + 80, {
+                                sourceId: parentNode.id,
+                                handle,
+                              });
+                            }
+                          }}
                         >
                           <div className="flow-list-branch-header">
                             <button
@@ -3271,7 +3121,7 @@ export function FlowSection() {
                                 gap: 4,
                                 fontWeight: 700,
                                 fontSize: 11,
-                                color: handle === 'true' ? '#15803d' : '#b91c1c',
+                                color: branchColor,
                                 cursor: 'pointer',
                                 padding: 0,
                               }}
@@ -3355,13 +3205,57 @@ export function FlowSection() {
                         const n = cur;
                         const state = nodeStates[n.id] ?? 'idle';
                         const isBranching = n.kind === 'if' || n.kind === 'try_catch';
+                        const isDropBefore = listDropTarget?.nodeId === n.id && listDropTarget.pos === 'before';
+                        const isDropAfter = listDropTarget?.nodeId === n.id && listDropTarget.pos === 'after';
 
                         items.push(
                           <div key={n.id}>
                             <div
-                              className={`flow-list-row ${selectedNodeId === n.id ? 'selected' : ''} ${
-                                state !== 'idle' ? state : ''
-                              } ${n.disabled ? 'commented' : ''}`}
+                              draggable={!running}
+                              className={`flow-list-row ${n.kind === 'step' ? 'flow-list-row--step' : ''} ${
+                                selectedNodeId === n.id ? 'selected' : ''
+                              } ${state !== 'idle' ? state : ''} ${n.disabled ? 'commented' : ''} ${
+                                isDropBefore ? 'drag-over-before' : isDropAfter ? 'drag-over-after' : ''
+                              }`}
+                              onDragStart={(e) => {
+                                e.stopPropagation();
+                                setDraggingListNodeId(n.id);
+                                e.dataTransfer.effectAllowed = 'move';
+                                e.dataTransfer.setData('text/plain', `node:${n.id}`);
+                              }}
+                              onDragEnd={() => {
+                                setDraggingListNodeId(null);
+                                setListDropTarget(null);
+                              }}
+                              onDragOver={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                const rect = e.currentTarget.getBoundingClientRect();
+                                const pos: 'before' | 'after' =
+                                  e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                                setListDropTarget({ nodeId: n.id, pos });
+                              }}
+                              onDragLeave={() => {
+                                if (listDropTarget?.nodeId === n.id) setListDropTarget(null);
+                              }}
+                              onDrop={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                const pos = listDropTarget?.nodeId === n.id ? listDropTarget.pos : 'after';
+                                setListDropTarget(null);
+                                if (draggingListNodeId && draggingListNodeId !== n.id) {
+                                  moveListNodeTo(draggingListNodeId, n.id, pos);
+                                  setDraggingListNodeId(null);
+                                  return;
+                                }
+                                const kind = (e.dataTransfer.getData(DND_MIME) || '') as NodeKind;
+                                if (kind) {
+                                  addNodeAt(kind, n.x + 260, n.y + 60, {
+                                    sourceId: n.id,
+                                    handle: 'default',
+                                  });
+                                }
+                              }}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setSelectedNodeId(n.id);
@@ -3374,6 +3268,7 @@ export function FlowSection() {
                                 setContextMenu({ nodeId: n.id, x: e.clientX, y: e.clientY });
                               }}
                             >
+                              <GripVertical size={14} color="#94a3b8" style={{ cursor: 'grab', flexShrink: 0 }} />
                               <span className="flow-list-step-num">{num}</span>
                               <div className={`flow-node-icon flow-node-icon--${n.kind}`}>
                                 {getNodeIcon(n)}
@@ -3459,10 +3354,11 @@ export function FlowSection() {
                                 {renderBranchSection(n, 'false', 'Catch')}
                               </>
                             )}
+                            {n.kind === 'step' && renderBranchSection(n, 'default', `Passos em "${n.label}"`)}
                           </div>
                         );
 
-                        if (isBranching) {
+                        if (isBranching || n.kind === 'step') {
                           break;
                         }
 
@@ -3507,571 +3403,210 @@ export function FlowSection() {
               </div>
             ) : (
             <div
-              ref={viewportRef}
-              className={`flow-canvas-viewport ${
-                isDragOverCanvas ? 'flow-canvas-viewport--dragover' : ''
-              } ${panning ? 'flow-canvas-viewport--panning' : ''}`}
-              style={{
-                backgroundPosition: `${pan.x}px ${pan.y}px`,
-                backgroundSize: `${Math.max(10, Math.round(20 * zoom))}px ${Math.max(10, Math.round(20 * zoom))}px`,
+              className="aa-flow-viewport"
+              onDragOver={(e) => e.preventDefault()}
+              onDrop={(e) => {
+                e.preventDefault();
+                const kind = (e.dataTransfer.getData(DND_MIME) || e.dataTransfer.getData('text/plain')) as NodeKind;
+                if (kind && !kind.startsWith('node:')) {
+                  addNodeAt(kind, 120 + nodes.length * 40, 140 + nodes.length * 30);
+                }
               }}
-              onDragOver={handleCanvasDragOver}
-              onDragLeave={handleCanvasDragLeave}
-              onDrop={handleCanvasDrop}
-              onWheel={handleViewportWheel}
-              onPointerDown={handleViewportPointerDown}
-              onPointerMove={handleStagePointerMove}
-              onPointerUp={handleStagePointerUp}
-              onMouseDown={handleViewportMouseDown}
-              onClick={() => setSelectedNodeId(null)}
-              onAuxClick={(e) => {
-                if (e.button === 1) e.preventDefault();
+              onClick={() => {
+                setSelectedNodeId(null);
+                setBranchInsertPicker(null);
               }}
             >
-              <div
-                ref={stageRef}
-                className="flow-canvas-stage"
-                style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}
-              >
-                {nodes.length === 0 && (
-                  <div className="flow-empty-overlay">
-                    <Workflow size={36} color="#94a3b8" />
-                    <strong>Arraste seus nós para começar</strong>
-                    <span>
-                      Solte <strong>Log</strong> e <strong>Script Linux</strong> aqui, posicione onde
-                      quiser e arraste a bolinha da direita de um nó até outro nó para conectar a seta.
-                    </span>
+              <div className="aa-flow-column">
+                <div className="aa-flow-pill aa-flow-pill--start">Start</div>
+                <div className="aa-flow-connector" />
+
+                {nodes.length === 0 ? (
+                  <div
+                    style={{
+                      padding: '28px 32px',
+                      border: '2px dashed #cbd5e1',
+                      borderRadius: 12,
+                      background: '#ffffff',
+                      color: '#64748b',
+                      textAlign: 'center',
+                      fontSize: 13,
+                    }}
+                  >
+                    Clique ou arraste uma ação do painel <strong>Actions</strong> à esquerda para montar o Flow.
                   </div>
-                )}
+                ) : (() => {
+                  const renderedFlow = new Set<string>();
 
-                {/* Camada SVG das Conexões (Setas) */}
-                <svg className="flow-svg-layer">
-                  <defs>
-                    <marker
-                      id="edge-arrow-default"
-                      viewBox="0 0 10 10"
-                      refX="8"
-                      refY="5"
-                      markerWidth="7"
-                      markerHeight="7"
-                      orient="auto-start-reverse"
-                    >
-                      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b" />
-                    </marker>
-                    <marker
-                      id="edge-arrow-active"
-                      viewBox="0 0 10 10"
-                      refX="8"
-                      refY="5"
-                      markerWidth="7"
-                      markerHeight="7"
-                      orient="auto-start-reverse"
-                    >
-                      <path d="M 0 1 L 10 5 L 0 9 z" fill="#003366" />
-                    </marker>
-                    <marker
-                      id="edge-arrow-done"
-                      viewBox="0 0 10 10"
-                      refX="8"
-                      refY="5"
-                      markerWidth="7"
-                      markerHeight="7"
-                      orient="auto-start-reverse"
-                    >
-                      <path d="M 0 1 L 10 5 L 0 9 z" fill="#15803d" />
-                    </marker>
-                  </defs>
+                  const getFlowIcon = (n: FlowNodeData) => {
+                    if (n.kind === 'step') return <Layers size={15} />;
+                    if (n.kind === 'log') return <FileText size={15} />;
+                    if (n.kind === 'http') return <Globe size={15} />;
+                    if (n.kind === 'file') return <FolderOpen size={15} />;
+                    if (n.kind === 'subflow') return <Workflow size={15} />;
+                    if (n.kind === 'try_catch') return <ShieldAlert size={15} />;
+                    if (n.kind === 'assert') return <ShieldCheck size={15} />;
+                    if (n.kind === 'db') return <Database size={15} />;
+                    if (n.kind === 'tibco') return <Radio size={15} />;
+                    if (n.kind === 'if') return <GitBranch size={15} />;
+                    return <Terminal size={15} />;
+                  };
 
-                  {edges.map((edge) => {
-                    const src = nodeMap.get(edge.source);
-                    const tgt = nodeMap.get(edge.target);
-                    if (!src || !tgt) return null;
+                  const getFlowPreview = (n: FlowNodeData): string => {
+                    if (n.kind === 'step') return n.description || 'Agrupador de passos';
+                    if (n.kind === 'log') return n.logPath || '(sem caminho)';
+                    if (n.kind === 'script') return n.script.split('\n')[0] || '(sem comando)';
+                    if (n.kind === 'http') return `${n.method} ${n.url || '(sem URL)'}`;
+                    if (n.kind === 'file') return `${FILE_ACTION_LABELS[n.action]} • ${n.path || ''}`;
+                    if (n.kind === 'db') return (n.query || '').split('\n')[0] || '(sem SQL)';
+                    if (n.kind === 'tibco') return tibcoTemplates.find((tp) => tp.id === n.templateId)?.name || '(template)';
+                    if (n.kind === 'subflow') return savedWorkflows.find((w) => w.id === n.targetWorkflowId)?.name || '(fluxo)';
+                    if (n.kind === 'assert') return `${n.conditions.length} asserção(ões)`;
+                    if (n.kind === 'if') return `${getIfConditions(n).length} condição(ões)`;
+                    return 'Try / Catch';
+                  };
 
-                    const x1 = src.x + NODE_WIDTH;
-                    const y1 =
-                      edge.sourceHandle === 'true'
-                        ? src.y + NODE_HEIGHT * 0.34
-                        : edge.sourceHandle === 'false'
-                          ? src.y + NODE_HEIGHT * 0.68
-                          : src.y + NODE_HEIGHT / 2;
-                    const x2 = tgt.x;
-                    const y2 = tgt.y + NODE_HEIGHT / 2;
-
-                    const srcState = nodeStates[src.id];
-                    const tgtState = nodeStates[tgt.id];
-                    const cls =
-                      tgtState === 'running'
-                        ? 'active'
-                        : srcState === 'succeeded' && tgtState === 'succeeded'
-                          ? 'done'
-                          : '';
-                    const strokeOverride =
-                      !cls && edge.sourceHandle === 'true'
-                        ? '#15803d'
-                        : !cls && edge.sourceHandle === 'false'
-                          ? '#b91c1c'
-                          : undefined;
-                    const marker =
-                      cls === 'active'
-                        ? 'url(#edge-arrow-active)'
-                        : cls === 'done'
-                          ? 'url(#edge-arrow-done)'
-                          : 'url(#edge-arrow-default)';
+                  const renderFlowBranch = (
+                    parentNode: FlowNodeData,
+                    handle: EdgeSourceHandle,
+                    title: string
+                  ) => {
+                    const starts = edges
+                      .filter((e) => e.source === parentNode.id && (e.sourceHandle ?? 'default') === handle)
+                      .map((e) => nodeMap.get(e.target))
+                      .filter((x): x is FlowNodeData => Boolean(x));
+                    const colCls =
+                      handle === 'true'
+                        ? 'aa-flow-branch-col--true'
+                        : handle === 'false'
+                          ? 'aa-flow-branch-col--false'
+                          : 'aa-flow-branch-col--step';
 
                     return (
-                      <path
-                        key={edge.id}
-                        d={bezierPath(x1, y1, x2, y2)}
-                        className={`flow-edge-path ${cls}`}
-                        style={strokeOverride ? { stroke: strokeOverride } : undefined}
-                        markerEnd={marker}
-                      />
-                    );
-                  })}
-
-                  {/* Prévia da seta sendo arrastada manualmente */}
-                  {connectingFrom && (() => {
-                    const src = nodeMap.get(connectingFrom.sourceId);
-                    if (!src) return null;
-                    const x1 = src.x + NODE_WIDTH;
-                    const y1 =
-                      connectingFrom.sourceHandle === 'true'
-                        ? src.y + NODE_HEIGHT * 0.34
-                        : connectingFrom.sourceHandle === 'false'
-                          ? src.y + NODE_HEIGHT * 0.68
-                          : src.y + NODE_HEIGHT / 2;
-                    return (
-                      <path
-                        d={bezierPath(x1, y1, connectingFrom.mouseX, connectingFrom.mouseY)}
-                        className="flow-edge-path draft"
-                        markerEnd="url(#edge-arrow-active)"
-                      />
-                    );
-                  })()}
-                </svg>
-
-                {/* Botões X no meio de cada conexão para desconectar */}
-                {!running &&
-                  edges.map((edge) => {
-                    const src = nodeMap.get(edge.source);
-                    const tgt = nodeMap.get(edge.target);
-                    if (!src || !tgt) return null;
-                    const srcY =
-                      edge.sourceHandle === 'true'
-                        ? src.y + NODE_HEIGHT * 0.34
-                        : edge.sourceHandle === 'false'
-                          ? src.y + NODE_HEIGHT * 0.68
-                          : src.y + NODE_HEIGHT / 2;
-                    const midX = (src.x + NODE_WIDTH + tgt.x) / 2;
-                    const midY = (srcY + tgt.y + NODE_HEIGHT / 2) / 2;
-                    return (
-                      <button
-                        key={`del-${edge.id}`}
-                        type="button"
-                        className="flow-edge-delete-btn"
-                        style={{ left: midX, top: midY }}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          removeEdge(edge.id);
-                        }}
-                        title="Remover conexão"
-                        aria-label="Remover conexão"
-                      >
-                        <X size={11} />
-                      </button>
-                    );
-                  })}
-
-                {/* Nós posicionáveis livremente */}
-                {nodes.map((node) => {
-                  const state = nodeStates[node.id] ?? 'idle';
-                  const stateClass = state === 'idle' ? '' : state;
-                  const isTargetHighlight =
-                    connectingFrom !== null &&
-                    connectingFrom.sourceId !== node.id &&
-                    hoverTargetNodeId === node.id;
-                  const agent =
-                    node.kind === 'script' || node.kind === 'file'
-                      ? agents.find((a) => a.id === node.selectedAgentId)
-                      : null;
-
-                  return (
-                    <div
-                      key={node.id}
-                      className={`flow-free-node ${selectedNodeId === node.id ? 'selected' : ''} ${stateClass} ${
-                        isTargetHighlight ? 'connect-target' : ''
-                      } ${node.disabled ? 'commented' : ''}`}
-                      style={{ left: node.x, top: node.y }}
-                      onPointerDown={(e) => handleNodePointerDown(e, node)}
-                      onContextMenu={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        setSelectedNodeId(node.id);
-                        setContextMenu({ nodeId: node.id, x: e.clientX, y: e.clientY });
-                      }}
-                      onPointerEnter={() => {
-                        if (connectingFrom && connectingFrom.sourceId !== node.id) {
-                          setHoverTargetNodeId(node.id);
-                        }
-                      }}
-                      onPointerLeave={() => {
-                        if (hoverTargetNodeId === node.id) {
-                          setHoverTargetNodeId(null);
-                        }
-                      }}
-                      onPointerUp={(e) => {
-                        if (connectingFrom && connectingFrom.sourceId !== node.id) {
-                          e.stopPropagation();
-                          completeConnection(node.id);
-                        }
-                      }}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setSelectedNodeId(node.id);
-                        setInspectorTab('node');
-                      }}
-                    >
-                      {/* Porta de Entrada (Esquerda) */}
-                      <button
-                        type="button"
-                        className="flow-port flow-port--in"
-                        title="Entrada: solte uma seta aqui para conectar"
-                        onPointerUp={(e) => {
-                          if (connectingFrom && connectingFrom.sourceId !== node.id) {
-                            e.stopPropagation();
-                            completeConnection(node.id);
-                          }
-                        }}
-                      />
-
-                      {/* Porta(s) de Saída (Direita) */}
-                      {node.kind === 'if' || node.kind === 'try_catch' ? (
-                        <>
-                          <span className="flow-port-tag flow-port-tag--true">
-                            {node.kind === 'try_catch' ? 'Try' : 'Sim'}
-                          </span>
-                          <button
-                            type="button"
-                            className="flow-port flow-port--true"
-                            title={
-                              node.kind === 'try_catch'
-                                ? 'Saída TRY (fluxo protegido): arraste até o próximo nó'
-                                : 'Saída VERDADEIRO (Sim): arraste até o próximo nó'
-                            }
-                            onPointerDown={(e) => handleOutputPortPointerDown(e, node.id, 'true')}
-                          />
-                          <span className="flow-port-tag flow-port-tag--false">
-                            {node.kind === 'try_catch' ? 'Catch' : 'Não'}
-                          </span>
-                          <button
-                            type="button"
-                            className="flow-port flow-port--false"
-                            title={
-                              node.kind === 'try_catch'
-                                ? 'Saída CATCH (tratamento de erro): arraste até o nó de erro'
-                                : 'Saída FALSO (Não): arraste até o próximo nó'
-                            }
-                            onPointerDown={(e) => handleOutputPortPointerDown(e, node.id, 'false')}
-                          />
-                        </>
-                      ) : (
-                        <button
-                          type="button"
-                          className="flow-port flow-port--out"
-                          title="Saída: clique e arraste até outro nó para conectar"
-                          onPointerDown={(e) => handleOutputPortPointerDown(e, node.id, 'default')}
-                        />
-                      )}
-
-                      {!running && (
-                        <button
-                          type="button"
-                          className="flow-node-remove"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            removeNode(node.id);
+                      <div key={`${parentNode.id}:${handle}`} className={`aa-flow-branch-col ${colCls}`}>
+                        <div
+                          style={{
+                            fontSize: 11,
+                            fontWeight: 700,
+                            textTransform: 'uppercase',
+                            color: handle === 'true' ? '#15803d' : handle === 'false' ? '#b91c1c' : '#334155',
+                            marginBottom: 8,
                           }}
-                          title="Remover nó"
-                          aria-label="Remover nó"
                         >
-                          <X size={12} />
-                        </button>
-                      )}
-
-                      <div className="flow-node-header">
-                        <div className="flow-node-title-wrap">
-                          <div
-                            className={`flow-node-icon ${
-                              node.kind === 'log'
-                                ? 'flow-node-icon--log'
-                                : node.kind === 'http'
-                                  ? 'flow-node-icon--http'
-                                  : node.kind === 'file'
-                                    ? 'flow-node-icon--file'
-                                    : node.kind === 'subflow'
-                                      ? 'flow-node-icon--subflow'
-                                    : node.kind === 'try_catch'
-                                      ? 'flow-node-icon--try_catch'
-                                    : node.kind === 'assert'
-                                      ? 'flow-node-icon--assert'
-                                    : node.kind === 'db'
-                                      ? 'flow-node-icon--db'
-                                    : node.kind === 'tibco'
-                                      ? 'flow-node-icon--tibco'
-                                    : node.kind === 'if'
-                                      ? 'flow-node-icon--if'
-                                      : 'flow-node-icon--script'
-                            }`}
-                          >
-                            {node.kind === 'log' ? (
-                              <FileText size={16} />
-                            ) : node.kind === 'http' ? (
-                              <Globe size={16} />
-                            ) : node.kind === 'file' ? (
-                              <FolderOpen size={16} />
-                            ) : node.kind === 'subflow' ? (
-                              <Workflow size={16} />
-                            ) : node.kind === 'try_catch' ? (
-                              <ShieldAlert size={16} />
-                            ) : node.kind === 'assert' ? (
-                              <ShieldCheck size={16} />
-                            ) : node.kind === 'db' ? (
-                              <Database size={16} />
-                            ) : node.kind === 'tibco' ? (
-                              <Radio size={16} />
-                            ) : node.kind === 'if' ? (
-                              <GitBranch size={16} />
-                            ) : (
-                              <Terminal size={16} />
-                            )}
-                          </div>
-                          <div>
-                            <div className="flow-node-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                              <span>{localizeNodeLabel(node.kind, node.label)}</span>
-                              {node.disabled && (
-                                <span
-                                  style={{
-                                    fontSize: 9.5,
-                                    fontWeight: 700,
-                                    background: '#e2e8f0',
-                                    color: '#475569',
-                                    padding: '1px 5px',
-                                    borderRadius: 4,
-                                    letterSpacing: '0.03em',
-                                  }}
-                                >
-                                  {t('flow.badge.commented')}
-                                </span>
-                              )}
-                            </div>
-                            <div className="flow-node-type">
-                              {node.kind === 'log'
-                                ? t('node.log.type')
-                                : node.kind === 'http'
-                                  ? `${t('node.http.type')} ${node.method}`
-                                  : node.kind === 'file'
-                                    ? FILE_ACTION_LABELS[node.action]
-                                    : node.kind === 'subflow'
-                                      ? t('node.subflow.type')
-                                    : node.kind === 'try_catch'
-                                      ? t('node.try_catch.type')
-                                    : node.kind === 'assert'
-                                      ? t('node.assert.type')
-                                    : node.kind === 'db'
-                                      ? `${t('node.db.type')} (${dbConnections.find((c) => c.id === node.connectionId)?.dbType || 'DB'})`
-                                    : node.kind === 'tibco'
-                                      ? node.dryRun
-                                        ? 'TIBCO RV (Dry-Run)'
-                                        : t('node.tibco.type')
-                                    : node.kind === 'if'
-                                      ? t('node.if.type')
-                                      : `${t('node.script.type')} (${node.shell || 'auto'})`}
-                            </div>
-                          </div>
+                          {title}
                         </div>
-                        {renderStatusIcon(state)}
-                      </div>
-
-                      <div className="flow-node-body">
-                        {node.kind === 'log' ? (
-                          <>
-                            <div className="flow-node-preview" title={node.logPath}>
-                              {node.logPath || '(sem caminho)'}
-                            </div>
-                            <div className="flow-node-meta">
-                              <span>
-                                {node.logMode === 'append' ? 'Acrescentar (>>)' : 'Sobrescrever (>)'}
-                              </span>
-                              <span>Log</span>
-                            </div>
-                          </>
-                        ) : node.kind === 'http' ? (
-                          <>
-                            <div className="flow-node-preview" title={node.url}>
-                              {node.method} {node.url || '(sem URL)'}
-                            </div>
-                            <div className="flow-node-meta">
-                              <span>
-                                {node.statusVariableName ? `status → ${node.statusVariableName}` : `${node.timeoutSeconds}s`}
-                              </span>
-                              <span>
-                                {node.responseVariableName ? `body → ${node.responseVariableName}` : 'REST'}
-                              </span>
-                            </div>
-                          </>
-                        ) : node.kind === 'file' ? (
-                          <>
-                            <div className="flow-node-preview" title={node.path}>
-                              {node.path || '(sem caminho)'}
-                            </div>
-                            <div className="flow-node-meta">
-                              <span>{agent ? agent.name : 'Sem agente'}</span>
-                              <span>
-                                {node.outputVariableName ? `→ ${node.outputVariableName}` : node.action}
-                              </span>
-                            </div>
-                          </>
-                        ) : node.kind === 'subflow' ? (
-                          <>
-                            <div className="flow-node-preview">
-                              {savedWorkflows.find((w) => w.id === node.targetWorkflowId)?.name || '(selecione fluxo)'}
-                            </div>
-                            <div className="flow-node-meta">
-                              <span>{Object.keys(node.inputValues || {}).length} input(s)</span>
-                              <span>{Object.keys(node.outputMappings || {}).length} output(s)</span>
-                            </div>
-                          </>
-                        ) : node.kind === 'try_catch' ? (
-                          <>
-                            <div className="flow-node-preview">
-                              Try (verde) • Catch (vermelho)
-                            </div>
-                            <div className="flow-node-meta">
-                              <span>
-                                {node.errorVariableName ? `erro → ${node.errorVariableName}` : 'Sem var. erro'}
-                              </span>
-                              <span>{node.failExecutionOnCatch ? 'Falha após Catch' : 'Trata erro'}</span>
-                            </div>
-                          </>
-                        ) : node.kind === 'assert' ? (
-                          <>
-                            <div className="flow-node-preview">
-                              {node.conditions.length} {node.conditions.length === 1 ? 'asserção' : 'asserções'} (
-                              {node.combinator ?? 'AND'})
-                            </div>
-                            <div className="flow-node-meta">
-                              <span>{node.stopOnFail !== false ? 'Hard Assert' : 'Soft Assert'}</span>
-                              <span>{node.outputVariableName ? `→ ${node.outputVariableName}` : 'QA'}</span>
-                            </div>
-                          </>
-                        ) : node.kind === 'db' ? (
-                          <>
-                            <div className="flow-node-preview" title={node.query}>
-                              {node.query || '(sem query SQL)'}
-                            </div>
-                            <div className="flow-node-meta">
-                              <span>{dbConnections.find((c) => c.id === node.connectionId)?.name || 'Sem conexão'}</span>
-                              <span>
-                                {node.outputVariableName
-                                  ? `→ ${node.outputVariableName}`
-                                  : node.rowCountVariableName
-                                    ? `linhas → ${node.rowCountVariableName}`
-                                    : 'SQL'}
-                              </span>
-                            </div>
-                          </>
-                        ) : node.kind === 'tibco' ? (
-                          <>
-                            <div className="flow-node-preview">
-                              {tibcoTemplates.find((t) => t.id === node.templateId)?.name || '(selecione template)'}
-                            </div>
-                            <div className="flow-node-meta">
-                              <span>
-                                {agents.find((a) => a.id === node.selectedAgentId)?.name || 'Sem agente'}
-                              </span>
-                              <span>{node.csvSource === 'path' ? 'CSV (servidor)' : 'CSV (conteúdo)'}</span>
-                            </div>
-                          </>
-                        ) : node.kind === 'if' ? (
-                          (() => {
-                            const rules = getIfConditions(node);
-                            const first = rules[0];
-                            const comb = node.combinator ?? 'AND';
-                            return (
-                              <>
-                                <div
-                                  className="flow-node-preview"
-                                  style={{ marginRight: 28 }}
-                                  title={IF_CONDITION_LABELS[first.conditionType]}
-                                >
-                                  {rules.length > 1
-                                    ? `${rules.length} condições (${comb})`
-                                    : IF_CONDITION_LABELS[first.conditionType]}
-                                </div>
-                                <div className="flow-node-meta" style={{ marginRight: 28 }}>
-                                  <span>{first.leftValue || '(vazio)'}</span>
-                                  <span>
-                                    {rules.length > 1
-                                      ? comb
-                                      : isUnaryCondition(first.conditionType)
-                                        ? ''
-                                        : first.rightValue}
-                                  </span>
-                                </div>
-                              </>
-                            );
-                          })()
+                        {starts.length === 0 ? (
+                          <div style={{ fontSize: 11.5, color: '#94a3b8', fontStyle: 'italic' }}>(vazio)</div>
                         ) : (
-                          <>
-                            <div className="flow-node-preview" title={node.script}>
-                              {node.script.split('\n')[0] || '(sem comando)'}
-                            </div>
-                            <div className="flow-node-meta">
-                              <span>{agent ? agent.name : 'Sem agente'}</span>
-                              <span>
-                                {node.outputVariableName ? `→ ${node.outputVariableName}` : `${node.timeoutSeconds}s`}
-                              </span>
-                            </div>
-                          </>
+                          starts.map((child) => renderFlowChain(child))
                         )}
                       </div>
-                    </div>
-                  );
-                })}
-              </div>
+                    );
+                  };
 
-              <div
-                className="flow-zoom-hud"
-                onPointerDown={(e) => e.stopPropagation()}
-                onMouseDown={(e) => e.stopPropagation()}
-              >
-                <button
-                  type="button"
-                  className="flow-zoom-btn"
-                  onClick={() => applyZoom(zoom - 0.15)}
-                  title="Afastar zoom"
-                >
-                  −
-                </button>
-                <button
-                  type="button"
-                  className="flow-zoom-btn"
-                  onClick={() => {
-                    setZoom(1);
-                    setPan({ x: 0, y: 0 });
-                  }}
-                  title="Centralizar e resetar zoom para 100%"
-                >
-                  {Math.round(zoom * 100)}%
-                </button>
-                <button
-                  type="button"
-                  className="flow-zoom-btn"
-                  onClick={() => applyZoom(zoom + 0.15)}
-                  title="Ampliar zoom"
-                >
-                  +
-                </button>
+                  const renderFlowChain = (startNode: FlowNodeData): JSX.Element[] => {
+                    const els: JSX.Element[] = [];
+                    let cur: FlowNodeData | undefined = startNode;
+                    while (cur && !renderedFlow.has(cur.id)) {
+                      renderedFlow.add(cur.id);
+                      const n = cur;
+                      const state = nodeStates[n.id] ?? 'idle';
+                      const isBranching = n.kind === 'if' || n.kind === 'try_catch';
+
+                      els.push(
+                        <div key={n.id} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+                          <div
+                            className={`aa-flow-card ${n.kind === 'step' ? 'aa-flow-card--step' : ''} ${
+                              selectedNodeId === n.id ? 'selected' : ''
+                            } ${state !== 'idle' ? state : ''} ${n.disabled ? 'commented' : ''}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedNodeId(n.id);
+                              setInspectorTab('node');
+                            }}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setSelectedNodeId(n.id);
+                              setContextMenu({ nodeId: n.id, x: e.clientX, y: e.clientY });
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+                              <div className={`flow-node-icon flow-node-icon--${n.kind}`}>
+                                {getFlowIcon(n)}
+                              </div>
+                              <div style={{ flex: 1, minWidth: 0 }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontWeight: 700, fontSize: 13, color: '#0f172a' }}>
+                                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                    {localizeNodeLabel(n.kind, n.label)}
+                                  </span>
+                                  {n.disabled && (
+                                    <span style={{ fontSize: 9, background: '#e2e8f0', color: '#475569', padding: '1px 4px', borderRadius: 3 }}>
+                                      {t('flow.badge.commented')}
+                                    </span>
+                                  )}
+                                </div>
+                                <div style={{ fontSize: 11.5, color: '#64748b', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                  {getFlowPreview(n)}
+                                </div>
+                              </div>
+                              {renderStatusIcon(state)}
+                            </div>
+                          </div>
+
+                          {n.kind === 'if' && (
+                            <div className="aa-flow-branches">
+                              {renderFlowBranch(n, 'true', 'Sim')}
+                              {renderFlowBranch(n, 'false', 'Não')}
+                            </div>
+                          )}
+                          {n.kind === 'try_catch' && (
+                            <div className="aa-flow-branches">
+                              {renderFlowBranch(n, 'true', 'Try')}
+                              {renderFlowBranch(n, 'false', 'Catch')}
+                            </div>
+                          )}
+                          {n.kind === 'step' && renderFlowBranch(n, 'default', `Step: ${n.label}`)}
+
+                          <div className="aa-flow-connector" />
+                        </div>
+                      );
+
+                      if (isBranching || n.kind === 'step') break;
+
+                      const nextEdges = edges.filter(
+                        (e) => e.source === n.id && (e.sourceHandle ?? 'default') === 'default'
+                      );
+                      if (nextEdges.length === 1) {
+                        cur = nodeMap.get(nextEdges[0].target);
+                      } else {
+                        for (const ne of nextEdges) {
+                          const tgt = nodeMap.get(ne.target);
+                          if (tgt && !renderedFlow.has(tgt.id)) {
+                            els.push(...renderFlowChain(tgt));
+                          }
+                        }
+                        break;
+                      }
+                    }
+                    return els;
+                  };
+
+                  const incomingSet = new Set(edges.map((e) => e.target));
+                  const roots = nodes
+                    .filter((n) => !incomingSet.has(n.id))
+                    .sort((a, b) => a.y - b.y || a.x - b.x);
+                  const out: JSX.Element[] = [];
+                  for (const r of roots) {
+                    if (!renderedFlow.has(r.id)) out.push(...renderFlowChain(r));
+                  }
+                  for (const leftover of nodes) {
+                    if (!renderedFlow.has(leftover.id)) out.push(...renderFlowChain(leftover));
+                  }
+                  return out;
+                })()}
+
+                <div className="aa-flow-pill aa-flow-pill--end">End</div>
               </div>
             </div>
             )}
@@ -4484,6 +4019,23 @@ export function FlowSection() {
                                   ))}
                               </div>
                             )}
+                          </div>
+                        </>
+                      ) : selectedNode.kind === 'step' ? (
+                        <>
+                          <div className="sei-alert sei-alert-info" style={{ fontSize: 12 }}>
+                            O nó <strong>Step</strong> agrupa e organiza etapas do fluxo (igual ao Automation Anywhere), sem alterar os dados.
+                          </div>
+                          <div className="sei-field">
+                            <label htmlFor="node-step-desc">Descrição da Etapa (opcional)</label>
+                            <textarea
+                              id="node-step-desc"
+                              className="sei-textarea"
+                              rows={3}
+                              value={selectedNode.description || ''}
+                              onChange={(e) => updateNode(selectedNode.id, { description: e.target.value })}
+                              placeholder="Ex.: Limpeza das tabelas Oracle antes do envio de massa"
+                            />
                           </div>
                         </>
                       ) : selectedNode.kind === 'subflow' ? (() => {

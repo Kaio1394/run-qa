@@ -40,8 +40,13 @@ const TRANSLATIONS: Record<Language, Record<string, string>> = {
     'flow.context.remove': 'Remover nó',
     'flow.badge.commented': 'COMENTADO',
     'flow.console.title': 'Console de Saída',
-    'flow.view.flowchart': 'Fluxograma',
+    'flow.view.flowchart': 'Flow',
     'flow.view.list': 'Lista',
+    'flow.actions.title': 'Ações (Actions)',
+    'flow.actions.search': 'Pesquisar ações...',
+    'node.step.title': 'Step',
+    'node.step.desc': 'Separador / Agrupador de passos',
+    'node.step.type': 'Etapa (Step)',
 
     // Node titles & descriptions
     'node.log.title': 'Log',
@@ -116,8 +121,13 @@ const TRANSLATIONS: Record<Language, Record<string, string>> = {
     'flow.context.remove': 'Remove node',
     'flow.badge.commented': 'DISABLED',
     'flow.console.title': 'Output Console',
-    'flow.view.flowchart': 'Flowchart',
+    'flow.view.flowchart': 'Flow',
     'flow.view.list': 'List',
+    'flow.actions.title': 'Actions',
+    'flow.actions.search': 'Search actions...',
+    'node.step.title': 'Step',
+    'node.step.desc': 'Group / Organize actions',
+    'node.step.type': 'Step',
 
     // Node titles & descriptions
     'node.log.title': 'Log',
@@ -170,6 +180,7 @@ const DEFAULT_LABELS_BY_KIND: Record<string, string[]> = {
   assert: ['Assert'],
   try_catch: ['Try / Catch'],
   subflow: ['Chamar Fluxo', 'Call Workflow'],
+  step: ['Step'],
 };
 
 interface I18nContextValue {

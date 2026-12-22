@@ -1497,3 +1497,229 @@ body,
   text-transform: uppercase;
   padding: 2px 4px;
 }
+
+.flow-node-icon--step {
+  background: #e2e8f0;
+  color: #1e293b;
+}
+
+/* Automation Anywhere-style Actions Accordion */
+.aa-actions-search {
+  width: 100%;
+  padding: 7px 10px 7px 30px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font-size: 12.5px;
+  outline: none;
+  background: #ffffff;
+}
+
+.aa-actions-search:focus {
+  border-color: #003366;
+  box-shadow: 0 0 0 2px rgba(0, 51, 102, 0.12);
+}
+
+.aa-cat-group {
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.aa-cat-header {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 6px;
+  border: none;
+  background: transparent;
+  font-size: 13px;
+  font-weight: 500;
+  color: #1e293b;
+  cursor: pointer;
+  text-align: left;
+}
+
+.aa-cat-header:hover {
+  background: #f1f5f9;
+}
+
+.aa-cat-items {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 2px 4px 8px 10px;
+}
+
+.aa-action-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: #334155;
+  cursor: grab;
+  border: 1px solid transparent;
+  background: transparent;
+}
+
+.aa-action-row:hover {
+  background: #eef2ff;
+  border-color: #c7d2fe;
+  color: #003366;
+}
+
+/* Drag-and-drop drop indicator in List view */
+.flow-list-row.drag-over-before {
+  box-shadow: 0 -3px 0 0 #0284c7;
+}
+
+.flow-list-row.drag-over-after {
+  box-shadow: 0 3px 0 0 #0284c7;
+}
+
+.flow-list-row--step {
+  background: #f1f5f9;
+  border-color: #94a3b8;
+  font-weight: 700;
+}
+
+.flow-list-branch--step {
+  border-left-color: #64748b;
+}
+
+/* Structured Vertical Auto-Flowchart (Automation Anywhere Flow mode) */
+.aa-flow-viewport {
+  flex: 1;
+  overflow: auto;
+  background-color: #f8fafc;
+  background-image: radial-gradient(#cbd5e1 1px, transparent 1px);
+  background-size: 20px 20px;
+  padding: 28px 32px 64px;
+}
+
+.aa-flow-column {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: fit-content;
+  margin: 0 auto;
+}
+
+.aa-flow-pill {
+  padding: 5px 18px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.aa-flow-pill--start {
+  background: #003366;
+  color: #ffffff;
+}
+
+.aa-flow-pill--end {
+  background: #e2e8f0;
+  color: #475569;
+}
+
+.aa-flow-connector {
+  width: 2px;
+  height: 22px;
+  background: #94a3b8;
+  position: relative;
+}
+
+.aa-flow-connector::after {
+  content: '';
+  position: absolute;
+  bottom: -1px;
+  left: -4px;
+  border-left: 5px solid transparent;
+  border-right: 5px solid transparent;
+  border-top: 6px solid #94a3b8;
+}
+
+.aa-flow-card {
+  width: 270px;
+  background: #ffffff;
+  border: 1.5px solid #cbd5e1;
+  border-radius: 10px;
+  padding: 10px 12px;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.06);
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.aa-flow-card:hover {
+  border-color: #64748b;
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.1);
+}
+
+.aa-flow-card.selected {
+  border-color: #003366;
+  box-shadow: 0 0 0 3px rgba(0, 51, 102, 0.16);
+}
+
+.aa-flow-card.running {
+  border-color: #0284c7;
+  background: #f0f9ff;
+}
+
+.aa-flow-card.succeeded {
+  border-color: #16a34a;
+}
+
+.aa-flow-card.failed {
+  border-color: #dc2626;
+  background: #fef2f2;
+}
+
+.aa-flow-card.commented {
+  opacity: 0.56;
+  border-style: dashed;
+  filter: grayscale(0.45);
+}
+
+.aa-flow-card--step {
+  background: #f1f5f9;
+  border-color: #64748b;
+}
+
+.aa-flow-branches {
+  display: flex;
+  gap: 28px;
+  align-items: flex-start;
+  justify-content: center;
+  margin-top: 8px;
+  padding-top: 12px;
+  border-top: 2px solid #cbd5e1;
+}
+
+.aa-flow-branch-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 280px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.65);
+  border: 1px dashed #cbd5e1;
+}
+
+.aa-flow-branch-col--true {
+  border-color: #86efac;
+  background: rgba(240, 253, 244, 0.55);
+}
+
+.aa-flow-branch-col--false {
+  border-color: #fca5a5;
+  background: rgba(254, 242, 242, 0.55);
+}
+
+.aa-flow-branch-col--step {
+  border-color: #94a3b8;
+  background: rgba(241, 245, 249, 0.7);
+  margin-top: 6px;
+}
