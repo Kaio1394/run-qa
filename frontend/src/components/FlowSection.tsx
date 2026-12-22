@@ -2738,7 +2738,7 @@ export function FlowSection() {
           const resolvedQuery = substituteVariables(node.query, runtimeVars);
 
           accumulatedOutput += `\n[SQL • ${node.label}] Executando em "${conn.name}" (${conn.dbType})...\n`;
-          accumulatedOutput += `→ Query: ${resolvedQuery.length > 300 ? `${resolvedQuery.slice(0, 300)}...` : resolvedQuery}\n`;
+          accumulatedOutput += `→ Query:\n${resolvedQuery}\n`;
           setConsoleLog(accumulatedOutput);
 
           usedDbSession = true;
