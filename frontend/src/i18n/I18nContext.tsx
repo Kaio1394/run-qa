@@ -47,6 +47,12 @@ const TRANSLATIONS: Record<Language, Record<string, string>> = {
     'node.step.title': 'Step',
     'node.step.desc': 'Separador / Agrupador de passos',
     'node.step.type': 'Etapa (Step)',
+    'node.loop.title': 'Loop',
+    'node.loop.desc': 'Repetir por Tabela, Lista, Dicionário ou N vezes',
+    'node.loop.type': 'Repetição (Loop)',
+    'node.break.title': 'Break',
+    'node.break.desc': 'Interromper Loop (somente dentro de Loop)',
+    'node.break.type': 'Interrupção (Break)',
 
     // Node titles & descriptions
     'node.log.title': 'Log',
@@ -128,6 +134,12 @@ const TRANSLATIONS: Record<Language, Record<string, string>> = {
     'node.step.title': 'Step',
     'node.step.desc': 'Group / Organize actions',
     'node.step.type': 'Step',
+    'node.loop.title': 'Loop',
+    'node.loop.desc': 'Iterate Table, List, Dictionary or N times',
+    'node.loop.type': 'Loop',
+    'node.break.title': 'Break',
+    'node.break.desc': 'Exit Loop (only inside a Loop)',
+    'node.break.type': 'Break',
 
     // Node titles & descriptions
     'node.log.title': 'Log',
@@ -181,6 +193,8 @@ const DEFAULT_LABELS_BY_KIND: Record<string, string[]> = {
   try_catch: ['Try / Catch'],
   subflow: ['Chamar Fluxo', 'Call Workflow'],
   step: ['Step'],
+  loop: ['Loop'],
+  break: ['Break'],
 };
 
 interface I18nContextValue {

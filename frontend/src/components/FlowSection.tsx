@@ -22,10 +22,12 @@ import {
   GripVertical,
   Layers,
   List,
+  LogOut,
   Play,
   Plus,
   Radio,
   RefreshCw,
+  Repeat,
   Save,
   Search,
   ShieldAlert,
@@ -68,7 +70,7 @@ import {
   WorkflowExecutionStatus,
 } from '../api/client';
 
-type NodeKind = 'log' | 'script' | 'http' | 'file' | 'if' | 'tibco' | 'db' | 'assert' | 'try_catch' | 'subflow' | 'step';
+type NodeKind = 'log' | 'script' | 'http' | 'file' | 'if' | 'tibco' | 'db' | 'assert' | 'try_catch' | 'subflow' | 'step' | 'loop' | 'break';
 type LogMode = 'append' | 'overwrite';
 type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 type ScriptShell = 'auto' | 'bash' | 'powershell' | 'cmd';
@@ -94,7 +96,8 @@ type IfConditionType =
   | 'LIST_IS_NOT_EMPTY'
   | 'FILE_EXISTS'
   | 'FILE_NOT_EXISTS';
-type EdgeSourceHandle = 'default' | 'true' | 'false';
+type EdgeSourceHandle = 'default' | 'true' | 'false' | 'loop_body';
+type LoopMode = 'table' | 'list' | 'dictionary' | 'times';
 type IfCombinator = 'AND' | 'OR';
 type NodeRunState = 'idle' | 'running' | 'succeeded' | 'failed';
 
@@ -221,6 +224,20 @@ interface StepNodeData extends BaseNodeData {
   description?: string;
 }
 
+interface LoopNodeData extends BaseNodeData {
+  kind: 'loop';
+  loopName: string;
+  loopMode: LoopMode;
+  sourceVariableName: string;
+  itemVariableName: string;
+  timesCount?: number;
+}
+
+interface BreakNodeData extends BaseNodeData {
+  kind: 'break';
+  targetLoopId: string;
+}
+
 type FlowNodeData =
   | LogNodeData
   | ScriptNodeData
@@ -232,7 +249,9 @@ type FlowNodeData =
   | AssertNodeData
   | TryCatchNodeData
   | SubflowNodeData
-  | StepNodeData;
+  | StepNodeData
+  | LoopNodeData
+  | BreakNodeData;
 
 interface FlowEdge {
   id: string;
@@ -242,7 +261,7 @@ interface FlowEdge {
 }
 
 type VariableScope = 'internal' | 'input' | 'output';
-type VariableValueType = 'string' | 'int' | 'list';
+type VariableValueType = 'string' | 'int' | 'list' | 'table' | 'dictionary';
 
 interface FlowVariable {
   id: string;
@@ -310,10 +329,192 @@ function parseWorkflowGraph(rawJson: string): StoredFlowGraph {
   return { nodes: [], edges: [], variables: [] };
 }
 
+function parseCsvLine(line: string, delimiter: string): string[] {
+  const result: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === delimiter && !inQuotes) {
+      result.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  result.push(current.trim());
+  return result;
+}
+
+function parseTableData(raw: string): { columns: string[]; rows: Record<string, string>[] } {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return { columns: [], rows: [] };
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        const colSet = new Set<string>();
+        const rows: Record<string, string>[] = [];
+        for (const item of parsed) {
+          if (item && typeof item === 'object' && !Array.isArray(item)) {
+            const rowObj: Record<string, string> = {};
+            for (const [k, v] of Object.entries(item as Record<string, unknown>)) {
+              colSet.add(k);
+              rowObj[k] = v == null ? '' : String(v);
+            }
+            rows.push(rowObj);
+          }
+        }
+        return { columns: Array.from(colSet), rows };
+      }
+    } catch {
+      // fall through to CSV parser
+    }
+  }
+
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  if (lines.length === 0) return { columns: [], rows: [] };
+
+  const headerLine = lines[0];
+  const commaCount = (headerLine.match(/,/g) || []).length;
+  const semiCount = (headerLine.match(/;/g) || []).length;
+  const delimiter = semiCount > commaCount ? ';' : ',';
+  const columns = parseCsvLine(headerLine, delimiter).filter(Boolean);
+  if (columns.length === 0) return { columns: [], rows: [] };
+
+  const rows: Record<string, string>[] = [];
+  for (let i = 1; i < lines.length; i++) {
+    const cells = parseCsvLine(lines[i], delimiter);
+    const rowObj: Record<string, string> = {};
+    for (let c = 0; c < columns.length; c++) {
+      rowObj[columns[c]] = cells[c] ?? '';
+    }
+    rows.push(rowObj);
+  }
+  return { columns, rows };
+}
+
+function parseDictionaryData(raw: string): Record<string, string> {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return {};
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const out: Record<string, string> = {};
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+          out[k] = v == null ? '' : String(v);
+        }
+        return out;
+      }
+    } catch {
+      // fall through to key=value lines
+    }
+  }
+  const out: Record<string, string> = {};
+  for (const line of trimmed.split(/\r?\n/)) {
+    const clean = line.trim();
+    if (!clean || clean.startsWith('#')) continue;
+    const eqIdx = clean.indexOf('=');
+    const colIdx = clean.indexOf(':');
+    const sepIdx = eqIdx > 0 ? eqIdx : colIdx;
+    if (sepIdx > 0) {
+      const k = clean.slice(0, sepIdx).trim();
+      const v = clean.slice(sepIdx + 1).trim();
+      if (k) out[k] = v;
+    }
+  }
+  return out;
+}
+
+function parseListItems(raw: string): string[] {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        return parsed.map((v) => (v == null ? '' : String(v)));
+      }
+    } catch {
+      // fallback
+    }
+  }
+  return trimmed
+    .split(/[\r\n,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function resolveVariableExpression(expr: string, values: Record<string, string>): string | undefined {
+  const clean = expr.trim();
+  if (!clean) return undefined;
+  if (Object.prototype.hasOwnProperty.call(values, clean)) {
+    return values[clean];
+  }
+
+  // Table/List indexed access: varName[0].Coluna or varName[0]
+  const idxMatch = clean.match(/^([A-Za-z_][A-Za-z0-9_]*)\[(\d+)\](?:\.([A-Za-z0-9_]+))?$/);
+  if (idxMatch) {
+    const [, baseName, idxStr, colName] = idxMatch;
+    if (!Object.prototype.hasOwnProperty.call(values, baseName)) return undefined;
+    const idx = Number.parseInt(idxStr, 10);
+    const tbl = parseTableData(values[baseName]);
+    if (tbl.rows.length > 0) {
+      const row = tbl.rows[idx];
+      if (!row) return '';
+      if (!colName) return JSON.stringify(row);
+      if (Object.prototype.hasOwnProperty.call(row, colName)) return row[colName];
+      const ciKey = Object.keys(row).find((k) => k.toLowerCase() === colName.toLowerCase());
+      return ciKey ? row[ciKey] : '';
+    }
+    const items = parseListItems(values[baseName]);
+    return items[idx] ?? '';
+  }
+
+  // Dot access: varName.prop or varName.length
+  const dotIdx = clean.indexOf('.');
+  if (dotIdx > 0) {
+    const baseName = clean.slice(0, dotIdx);
+    const prop = clean.slice(dotIdx + 1);
+    if (!Object.prototype.hasOwnProperty.call(values, baseName)) return undefined;
+    const rawVal = values[baseName];
+    if (prop === 'length') {
+      const tbl = parseTableData(rawVal);
+      if (tbl.rows.length > 0) return String(tbl.rows.length);
+      const dict = parseDictionaryData(rawVal);
+      if (Object.keys(dict).length > 0 && rawVal.trim().startsWith('{')) {
+        return String(Object.keys(dict).length);
+      }
+      return String(parseListItems(rawVal).length);
+    }
+    const dict = parseDictionaryData(rawVal);
+    if (Object.prototype.hasOwnProperty.call(dict, prop)) return dict[prop];
+    const ciKey = Object.keys(dict).find((k) => k.toLowerCase() === prop.toLowerCase());
+    if (ciKey) return dict[ciKey];
+  }
+
+  return undefined;
+}
+
 function substituteVariables(text: string, values: Record<string, string>): string {
-  return text.replace(/\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g, (match, varName: string) => {
-    return Object.prototype.hasOwnProperty.call(values, varName) ? values[varName] : match;
-  });
+  return text.replace(
+    /\{\{\s*([A-Za-z_][A-Za-z0-9_]*(?:\[\d+\])?(?:\.[A-Za-z0-9_]+)*)\s*\}\}/g,
+    (match, expr: string) => {
+      const resolved = resolveVariableExpression(expr, values);
+      return resolved !== undefined ? resolved : match;
+    }
+  );
 }
 
 function extractOutputsFromLog(output: string, declaredOutputNames: Set<string>): Record<string, string> {
@@ -406,10 +607,58 @@ function parseListLength(raw: string): number {
 
 function resolveIfValue(expr: string, vars: Record<string, string>): string {
   const trimmed = expr.trim();
-  if (Object.prototype.hasOwnProperty.call(vars, trimmed)) {
-    return vars[trimmed];
+  const direct = resolveVariableExpression(trimmed, vars);
+  if (direct !== undefined) {
+    return direct;
   }
   return substituteVariables(expr, vars);
+}
+
+function getEnclosingLoops(
+  nodeId: string,
+  allNodes: FlowNodeData[],
+  allEdges: FlowEdge[]
+): LoopNodeData[] {
+  const byId = new Map(allNodes.map((n) => [n.id, n]));
+  const result: LoopNodeData[] = [];
+  const seenLoopIds = new Set<string>();
+  const visited = new Set<string>();
+  const queue: string[] = [nodeId];
+
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    if (visited.has(cur)) continue;
+    visited.add(cur);
+    for (const e of allEdges) {
+      if (e.target !== cur) continue;
+      const parent = byId.get(e.source);
+      if (!parent) continue;
+      if (parent.kind === 'loop' && (e.sourceHandle ?? 'default') === 'loop_body') {
+        if (!seenLoopIds.has(parent.id)) {
+          seenLoopIds.add(parent.id);
+          result.push(parent);
+        }
+      }
+      if (!visited.has(parent.id)) {
+        queue.push(parent.id);
+      }
+    }
+  }
+  return result;
+}
+
+function getEnclosingLoopsForTarget(
+  sourceId: string,
+  handle: EdgeSourceHandle,
+  allNodes: FlowNodeData[],
+  allEdges: FlowEdge[]
+): LoopNodeData[] {
+  const src = allNodes.find((n) => n.id === sourceId);
+  const outer = getEnclosingLoops(sourceId, allNodes, allEdges);
+  if (src && src.kind === 'loop' && handle === 'loop_body') {
+    return [src, ...outer.filter((l) => l.id !== src.id)];
+  }
+  return outer;
 }
 
 function getIfConditions(node: IfNodeData): IfConditionRule[] {
@@ -740,9 +989,73 @@ export function FlowSection() {
     y: number,
     connectFrom?: { sourceId: string; handle: EdgeSourceHandle }
   ) => {
+    let effectiveConnectFrom = connectFrom;
+    let resolvedTargetLoopId = '';
+
+    if (kind === 'break') {
+      if (effectiveConnectFrom) {
+        const enclosing = getEnclosingLoopsForTarget(
+          effectiveConnectFrom.sourceId,
+          effectiveConnectFrom.handle,
+          nodes,
+          edges
+        );
+        if (enclosing.length === 0) {
+          setEditorError('O nó Break só pode ser adicionado dentro de um bloco Loop.');
+          return;
+        }
+        resolvedTargetLoopId = enclosing[0].id;
+      } else {
+        const selected = nodes.find((n) => n.id === selectedNodeId);
+        if (selected && selected.kind === 'loop') {
+          effectiveConnectFrom = { sourceId: selected.id, handle: 'loop_body' };
+          resolvedTargetLoopId = selected.id;
+        } else if (selected) {
+          const enclosing = getEnclosingLoops(selected.id, nodes, edges);
+          if (enclosing.length === 0) {
+            setEditorError(
+              'O nó Break só pode ser adicionado dentro de um bloco Loop. Selecione um Loop ou um passo dentro de um Loop.'
+            );
+            return;
+          }
+          effectiveConnectFrom = { sourceId: selected.id, handle: 'default' };
+          resolvedTargetLoopId = enclosing[0].id;
+        } else {
+          setEditorError(
+            'O nó Break só pode ser adicionado dentro de um bloco Loop. Selecione um Loop ou um passo dentro de um Loop.'
+          );
+          return;
+        }
+      }
+    }
+
     const id = createId();
+    const existingLoopCount = nodes.filter((n) => n.kind === 'loop').length;
+    const firstTableVar = variables.find((v) => v.valueType === 'table' && v.name.trim())?.name.trim() ?? '';
     const newNode: FlowNodeData =
-      kind === 'log'
+      kind === 'loop'
+        ? {
+            id,
+            kind: 'loop',
+            label: t('node.loop.title'),
+            x,
+            y,
+            loopName: `Loop_${existingLoopCount + 1}`,
+            loopMode: 'table',
+            sourceVariableName: firstTableVar,
+            itemVariableName: 'row',
+            timesCount: 3,
+          }
+        : kind === 'break'
+          ? {
+              id,
+              kind: 'break',
+              label: t('node.break.title'),
+              x,
+              y,
+              targetLoopId: resolvedTargetLoopId,
+            }
+          : kind === 'log'
         ? {
             id,
             kind: 'log',
@@ -905,14 +1218,14 @@ export function FlowSection() {
                 };
 
     setNodes((prev) => [...prev, newNode]);
-    if (connectFrom) {
+    if (effectiveConnectFrom) {
       setEdges((prev) => [
         ...prev,
         {
           id: createId(),
-          source: connectFrom.sourceId,
+          source: effectiveConnectFrom!.sourceId,
           target: id,
-          sourceHandle: connectFrom.handle,
+          sourceHandle: effectiveConnectFrom!.handle,
         },
       ]);
     } else if (editorViewMode === 'list' && nodes.length > 0) {
@@ -974,6 +1287,15 @@ export function FlowSection() {
       return false;
     };
     if (isDescendant(draggedId, targetId)) return;
+
+    // Break node can only live inside a Loop
+    if (draggedNode.kind === 'break') {
+      const targetLoops = getEnclosingLoops(targetId, nodes, edges);
+      if (targetLoops.length === 0) {
+        setEditorError('O nó Break não pode ser movido para fora de um bloco Loop.');
+        return;
+      }
+    }
 
     setEdges((prev) => {
       const oldIncoming = prev.filter((e) => e.target === draggedId);
@@ -1130,6 +1452,8 @@ export function FlowSection() {
       | Partial<TryCatchNodeData>
       | Partial<SubflowNodeData>
       | Partial<StepNodeData>
+      | Partial<LoopNodeData>
+      | Partial<BreakNodeData>
   ) => {
     setNodes((prev) =>
       prev.map((n) => (n.id === id ? ({ ...n, ...patch } as FlowNodeData) : n))
@@ -1438,8 +1762,9 @@ export function FlowSection() {
       graphVars: FlowVariable[],
       inputOverrides: Record<string, string>,
       depth: number,
-      isRoot: boolean
-    ): Promise<{ ok: boolean; error?: string; outputs: Record<string, string> }> => {
+      isRoot: boolean,
+      sharedRuntimeVars?: Record<string, string>
+    ): Promise<{ ok: boolean; error?: string; outputs: Record<string, string>; breakLoopId?: string }> => {
       const nodes = graphNodes;
       const edges = graphEdges;
       const variables = graphVars;
@@ -1448,7 +1773,9 @@ export function FlowSection() {
 
       const ordered = topologicalOrder(nodes, edges);
       const incomingLogByNode = new Map<string, { logPath: string; logMode: LogMode }>();
-      const hasBranchingNode = nodes.some((n) => n.kind === 'if' || n.kind === 'try_catch');
+      const hasBranchingNode = nodes.some(
+        (n) => n.kind === 'if' || n.kind === 'try_catch' || n.kind === 'loop'
+      );
       const incomingCount = new Map<string, number>();
       for (const n of nodes) incomingCount.set(n.id, 0);
       for (const e of edges) {
@@ -1488,34 +1815,36 @@ export function FlowSection() {
       const tryOwnerByNode = new Map<string, TryCatchNodeData>();
 
       // Prepare runtime variables (Internal + Input defaults/overrides + Output fallbacks)
-      const runtimeVars: Record<string, string> = {};
+      const runtimeVars: Record<string, string> = sharedRuntimeVars ?? {};
       const writableVarNames = new Set<string>();
       const initialCaptured: Record<string, string> = {};
       for (const v of variables) {
         const cleanName = v.name.trim();
         if (!cleanName) continue;
-        if (v.scope === 'input') {
-          runtimeVars[cleanName] = Object.prototype.hasOwnProperty.call(inputOverrides, cleanName)
-            ? inputOverrides[cleanName]
-            : v.defaultValue;
-        } else if (v.scope === 'internal') {
-          runtimeVars[cleanName] = v.defaultValue;
+        if (!sharedRuntimeVars) {
+          if (v.scope === 'input') {
+            runtimeVars[cleanName] = Object.prototype.hasOwnProperty.call(inputOverrides, cleanName)
+              ? inputOverrides[cleanName]
+              : v.defaultValue;
+          } else if (v.scope === 'internal') {
+            runtimeVars[cleanName] = v.defaultValue;
+          }
         }
         if (v.scope === 'internal' || v.scope === 'output') {
           writableVarNames.add(cleanName);
-          if (v.defaultValue) {
+          if (!sharedRuntimeVars && v.defaultValue) {
             initialCaptured[cleanName] = v.defaultValue;
           }
         }
       }
-      if (isRoot) {
+      if (isRoot && !sharedRuntimeVars) {
         setCapturedOutputs(initialCaptured);
       }
 
-      if (Object.keys(runtimeVars).length > 0) {
+      if (!sharedRuntimeVars && Object.keys(runtimeVars).length > 0) {
         const prefix = isRoot ? '[Variáveis Iniciais]' : `[Subfluxo Nível ${depth} • Variáveis]`;
         accumulatedOutput += `${prefix} ${Object.entries(runtimeVars)
-          .map(([k, val]) => `${k}=${val}`)
+          .map(([k, val]) => `${k}=${val.length > 80 ? `${val.slice(0, 80)}...` : val}`)
           .join(', ')}\n`;
         setConsoleLog(accumulatedOutput);
       }
@@ -1599,6 +1928,137 @@ export function FlowSection() {
           setConsoleLog(accumulatedOutput);
           setNodeStates((prev) => ({ ...prev, [node.id]: 'succeeded' }));
           activateOutgoing(node.id);
+          continue;
+        }
+
+        if (node.kind === 'break') {
+          const targetLoop = nodes.find((n) => n.id === node.targetLoopId && n.kind === 'loop') as
+            | LoopNodeData
+            | undefined;
+          accumulatedOutput += `\n[Break • ${node.label}] Interrompendo loop${
+            targetLoop ? ` "${targetLoop.loopName || targetLoop.label}"` : ' atual'
+          }...\n`;
+          setConsoleLog(accumulatedOutput);
+          setNodeStates((prev) => ({ ...prev, [node.id]: 'succeeded' }));
+          return {
+            ok: true,
+            outputs: runtimeVars,
+            breakLoopId: node.targetLoopId || '__INNERMOST__',
+          };
+        }
+
+        if (node.kind === 'loop') {
+          const loopLabel = node.loopName?.trim() || node.label;
+          const bodyStarts = edges
+            .filter((e) => e.source === node.id && (e.sourceHandle ?? 'default') === 'loop_body')
+            .map((e) => e.target);
+          const afterStarts = edges
+            .filter((e) => e.source === node.id && (e.sourceHandle ?? 'default') === 'default')
+            .map((e) => e.target);
+          const afterScope = collectReachable(afterStarts);
+          const rawBodyScope = collectReachable(bodyStarts);
+          const bodyNodeIds = new Set<string>();
+          for (const nid of rawBodyScope) {
+            if (!afterScope.has(nid) && nid !== node.id) {
+              bodyNodeIds.add(nid);
+              visitedNodes.add(nid);
+            }
+          }
+
+          const bodyNodes = nodes.filter((n) => bodyNodeIds.has(n.id));
+          const bodyEdges = edges.filter((e) => bodyNodeIds.has(e.source) && bodyNodeIds.has(e.target));
+          const itemVar = (node.itemVariableName || 'row').trim() || 'row';
+
+          let iterations: Array<Record<string, string>> = [];
+          if (node.loopMode === 'table') {
+            const raw = runtimeVars[node.sourceVariableName?.trim() || ''] ?? '';
+            const tbl = parseTableData(raw);
+            iterations = tbl.rows.map((rowObj, idx) => {
+              const map: Record<string, string> = {
+                [itemVar]: JSON.stringify(rowObj),
+                [`${itemVar}_index`]: String(idx),
+                [`${itemVar}_number`]: String(idx + 1),
+              };
+              for (const [col, val] of Object.entries(rowObj)) {
+                map[`${itemVar}.${col}`] = val;
+              }
+              return map;
+            });
+          } else if (node.loopMode === 'list') {
+            const raw = runtimeVars[node.sourceVariableName?.trim() || ''] ?? '';
+            const listItems = parseListItems(raw);
+            iterations = listItems.map((val, idx) => ({
+              [itemVar]: val,
+              [`${itemVar}_index`]: String(idx),
+              [`${itemVar}_number`]: String(idx + 1),
+            }));
+          } else if (node.loopMode === 'dictionary') {
+            const raw = runtimeVars[node.sourceVariableName?.trim() || ''] ?? '';
+            const dict = parseDictionaryData(raw);
+            iterations = Object.entries(dict).map(([k, v], idx) => ({
+              [itemVar]: JSON.stringify({ key: k, value: v }),
+              [`${itemVar}.key`]: k,
+              [`${itemVar}.value`]: v,
+              [`${itemVar}_index`]: String(idx),
+              [`${itemVar}_number`]: String(idx + 1),
+            }));
+          } else {
+            const total = Math.max(0, Math.min(10000, Number(node.timesCount) || 0));
+            iterations = Array.from({ length: total }, (_, idx) => ({
+              [itemVar]: String(idx + 1),
+              [`${itemVar}_index`]: String(idx),
+              [`${itemVar}_number`]: String(idx + 1),
+            }));
+          }
+
+          accumulatedOutput += `\n=== [Loop • ${loopLabel}] Iniciando (${iterations.length} iteração(ões), modo=${node.loopMode}) ===\n`;
+          setConsoleLog(accumulatedOutput);
+
+          let outerBreakId: string | undefined;
+          for (let idx = 0; idx < iterations.length; idx++) {
+            if (cancelRequestedRef.current) {
+              if (isRoot) finalAuditStatus = 'CANCELLED';
+              return { ok: false, error: 'Execução cancelada.', outputs: runtimeVars };
+            }
+            Object.assign(runtimeVars, iterations[idx]);
+            accumulatedOutput += `→ [Loop • ${loopLabel}] Iteração ${idx + 1}/${iterations.length}\n`;
+            setConsoleLog(accumulatedOutput);
+
+            if (bodyNodes.length > 0) {
+              const bodyRes = await executeGraph(
+                bodyNodes,
+                bodyEdges,
+                variables,
+                {},
+                depth,
+                isRoot,
+                runtimeVars
+              );
+              if (!bodyRes.ok) {
+                throw new Error(bodyRes.error || `Erro na iteração ${idx + 1} do Loop "${loopLabel}".`);
+              }
+              if (bodyRes.breakLoopId) {
+                if (bodyRes.breakLoopId === '__INNERMOST__' || bodyRes.breakLoopId === node.id) {
+                  accumulatedOutput += `=== [Loop • ${loopLabel}] Interrompido via Break na iteração ${idx + 1} ===\n`;
+                  setConsoleLog(accumulatedOutput);
+                  break;
+                } else {
+                  outerBreakId = bodyRes.breakLoopId;
+                  break;
+                }
+              }
+            }
+          }
+
+          if (outerBreakId) {
+            setNodeStates((prev) => ({ ...prev, [node.id]: 'succeeded' }));
+            return { ok: true, outputs: runtimeVars, breakLoopId: outerBreakId };
+          }
+
+          accumulatedOutput += `=== [Loop • ${loopLabel}] Concluído ===\n`;
+          setConsoleLog(accumulatedOutput);
+          setNodeStates((prev) => ({ ...prev, [node.id]: 'succeeded' }));
+          activateOutgoing(node.id, 'default');
           continue;
         }
 
@@ -2217,20 +2677,10 @@ export function FlowSection() {
           const updatedVars: Record<string, string> = {};
           const outVar = node.outputVariableName?.trim();
           if (outVar) {
-            const varDef = variables.find((v) => v.name.trim() === outVar);
             if (res.queryType === 'SELECT') {
-              if (
-                res.rows.length === 1 &&
-                res.columns.length === 1 &&
-                varDef?.valueType !== 'list'
-              ) {
-                const singleVal = res.rows[0][res.columns[0]];
-                updatedVars[outVar] = singleVal == null ? '' : String(singleVal);
-              } else {
-                updatedVars[outVar] = JSON.stringify(res.rows);
-              }
+              updatedVars[outVar] = JSON.stringify(res.rows);
             } else {
-              updatedVars[outVar] = String(res.affectedRows);
+              updatedVars[outVar] = JSON.stringify([{ affectedRows: res.affectedRows }]);
             }
           }
 
@@ -2809,6 +3259,8 @@ export function FlowSection() {
                     label: 'Control / Flow',
                     items: [
                       { kind: 'if', title: t('node.if.title'), icon: <GitBranch size={13} /> },
+                      { kind: 'loop', title: t('node.loop.title'), icon: <Repeat size={13} /> },
+                      { kind: 'break', title: t('node.break.title'), icon: <LogOut size={13} /> },
                       { kind: 'try_catch', title: t('node.try_catch.title'), icon: <ShieldAlert size={13} /> },
                       { kind: 'assert', title: t('node.assert.title'), icon: <ShieldCheck size={13} /> },
                       { kind: 'subflow', title: t('node.subflow.title'), icon: <Workflow size={13} /> },
@@ -2931,8 +3383,17 @@ export function FlowSection() {
                     kind === 'db' ||
                     kind === 'assert' ||
                     kind === 'try_catch' ||
-                    kind === 'subflow'
+                    kind === 'subflow' ||
+                    kind === 'step' ||
+                    kind === 'loop' ||
+                    kind === 'break'
                   ) {
+                    if (kind === 'break') {
+                      setEditorError(
+                        'O nó Break só pode ser solto dentro de um bloco Loop (ou de um passo dentro do Loop).'
+                      );
+                      return;
+                    }
                     addNodeAt(kind, 120 + nodes.length * 280, 140);
                   }
                 }}
@@ -2994,6 +3455,25 @@ export function FlowSection() {
                       if (n.kind === 'step') {
                         return n.description || 'Agrupador de passos';
                       }
+                      if (n.kind === 'loop') {
+                        const modeTxt =
+                          n.loopMode === 'table'
+                            ? `Tabela "${n.sourceVariableName || '?'}" → {{${n.itemVariableName || 'row'}.Coluna}}`
+                            : n.loopMode === 'list'
+                              ? `Lista "${n.sourceVariableName || '?'}" → {{${n.itemVariableName || 'row'}}}`
+                              : n.loopMode === 'dictionary'
+                                ? `Dicionário "${n.sourceVariableName || '?'}" → {{${n.itemVariableName || 'row'}.key}}`
+                                : `${n.timesCount ?? 0}x → {{${n.itemVariableName || 'row'}}}`;
+                        return `[${n.loopName || 'Loop'}] ${modeTxt}`;
+                      }
+                      if (n.kind === 'break') {
+                        const tgt = nodes.find((x) => x.id === n.targetLoopId && x.kind === 'loop') as
+                          | LoopNodeData
+                          | undefined;
+                        return tgt
+                          ? `Parar loop: ${tgt.loopName || tgt.label}`
+                          : 'Parar loop atual (mais interno)';
+                      }
                       if (n.kind === 'try_catch') {
                         return n.errorVariableName ? `erro → ${n.errorVariableName}` : 'Bloco protegido Try / Catch';
                       }
@@ -3002,6 +3482,8 @@ export function FlowSection() {
 
                     const getNodeIcon = (n: FlowNodeData) => {
                       if (n.kind === 'step') return <Layers size={14} />;
+                      if (n.kind === 'loop') return <Repeat size={14} />;
+                      if (n.kind === 'break') return <LogOut size={14} />;
                       if (n.kind === 'log') return <FileText size={14} />;
                       if (n.kind === 'http') return <Globe size={14} />;
                       if (n.kind === 'file') return <FolderOpen size={14} />;
@@ -3016,6 +3498,8 @@ export function FlowSection() {
 
                     const quickKinds: Array<{ kind: NodeKind; label: string }> = [
                       { kind: 'step', label: t('node.step.title') },
+                      { kind: 'loop', label: t('node.loop.title') },
+                      { kind: 'break', label: t('node.break.title') },
                       { kind: 'script', label: t('node.script.title') },
                       { kind: 'db', label: t('node.db.title') },
                       { kind: 'tibco', label: t('node.tibco.title') },
@@ -3041,14 +3525,24 @@ export function FlowSection() {
                         .filter((x): x is FlowNodeData => Boolean(x));
                       const pickerOpen =
                         branchInsertPicker?.sourceId === parentNode.id && branchInsertPicker.handle === handle;
+                      const insideLoop =
+                        getEnclosingLoopsForTarget(parentNode.id, handle, nodes, edges).length > 0;
                       const branchColor =
-                        handle === 'true' ? '#15803d' : handle === 'false' ? '#b91c1c' : '#334155';
+                        handle === 'true'
+                          ? '#15803d'
+                          : handle === 'false'
+                            ? '#b91c1c'
+                            : handle === 'loop_body'
+                              ? '#0369a1'
+                              : '#334155';
                       const branchCls =
                         handle === 'true'
                           ? 'flow-list-branch--true'
                           : handle === 'false'
                             ? 'flow-list-branch--false'
-                            : 'flow-list-branch--step';
+                            : handle === 'loop_body'
+                              ? 'flow-list-branch--loop'
+                              : 'flow-list-branch--step';
 
                       return (
                         <div
@@ -3062,6 +3556,13 @@ export function FlowSection() {
                             e.preventDefault();
                             e.stopPropagation();
                             if (draggingListNodeId && draggingListNodeId !== parentNode.id) {
+                              const draggedNode = nodeMap.get(draggingListNodeId);
+                              if (draggedNode?.kind === 'break' && !insideLoop) {
+                                setEditorError('O nó Break não pode ser movido para fora de um bloco Loop.');
+                                setDraggingListNodeId(null);
+                                setListDropTarget(null);
+                                return;
+                              }
                               if (starts.length > 0) {
                                 moveListNodeTo(draggingListNodeId, starts[starts.length - 1].id, 'after');
                               } else {
@@ -3160,7 +3661,9 @@ export function FlowSection() {
                               }}
                               onClick={(e) => e.stopPropagation()}
                             >
-                              {quickKinds.map((qk) => (
+                              {quickKinds
+                                .filter((qk) => qk.kind !== 'break' || insideLoop)
+                                .map((qk) => (
                                 <button
                                   key={qk.kind}
                                   type="button"
@@ -3213,6 +3716,8 @@ export function FlowSection() {
                             <div
                               draggable={!running}
                               className={`flow-list-row ${n.kind === 'step' ? 'flow-list-row--step' : ''} ${
+                                n.kind === 'loop' ? 'flow-list-row--loop' : ''
+                              } ${
                                 selectedNodeId === n.id ? 'selected' : ''
                               } ${state !== 'idle' ? state : ''} ${n.disabled ? 'commented' : ''} ${
                                 isDropBefore ? 'drag-over-before' : isDropAfter ? 'drag-over-after' : ''
@@ -3355,6 +3860,8 @@ export function FlowSection() {
                               </>
                             )}
                             {n.kind === 'step' && renderBranchSection(n, 'default', `Passos em "${n.label}"`)}
+                            {n.kind === 'loop' &&
+                              renderBranchSection(n, 'loop_body', `Loop "${n.loopName || n.label}"`)}
                           </div>
                         );
 
@@ -3440,6 +3947,8 @@ export function FlowSection() {
 
                   const getFlowIcon = (n: FlowNodeData) => {
                     if (n.kind === 'step') return <Layers size={15} />;
+                    if (n.kind === 'loop') return <Repeat size={15} />;
+                    if (n.kind === 'break') return <LogOut size={15} />;
                     if (n.kind === 'log') return <FileText size={15} />;
                     if (n.kind === 'http') return <Globe size={15} />;
                     if (n.kind === 'file') return <FolderOpen size={15} />;
@@ -3454,6 +3963,13 @@ export function FlowSection() {
 
                   const getFlowPreview = (n: FlowNodeData): string => {
                     if (n.kind === 'step') return n.description || 'Agrupador de passos';
+                    if (n.kind === 'loop') return `[${n.loopName || 'Loop'}] ${n.loopMode}: ${n.sourceVariableName || `${n.timesCount ?? 0}x`}`;
+                    if (n.kind === 'break') {
+                      const tgt = nodes.find((x) => x.id === n.targetLoopId && x.kind === 'loop') as
+                        | LoopNodeData
+                        | undefined;
+                      return tgt ? `Parar: ${tgt.loopName || tgt.label}` : 'Parar loop atual';
+                    }
                     if (n.kind === 'log') return n.logPath || '(sem caminho)';
                     if (n.kind === 'script') return n.script.split('\n')[0] || '(sem comando)';
                     if (n.kind === 'http') return `${n.method} ${n.url || '(sem URL)'}`;
@@ -3480,7 +3996,9 @@ export function FlowSection() {
                         ? 'aa-flow-branch-col--true'
                         : handle === 'false'
                           ? 'aa-flow-branch-col--false'
-                          : 'aa-flow-branch-col--step';
+                          : handle === 'loop_body'
+                            ? 'aa-flow-branch-col--loop'
+                            : 'aa-flow-branch-col--step';
 
                     return (
                       <div key={`${parentNode.id}:${handle}`} className={`aa-flow-branch-col ${colCls}`}>
@@ -3489,7 +4007,14 @@ export function FlowSection() {
                             fontSize: 11,
                             fontWeight: 700,
                             textTransform: 'uppercase',
-                            color: handle === 'true' ? '#15803d' : handle === 'false' ? '#b91c1c' : '#334155',
+                            color:
+                              handle === 'true'
+                                ? '#15803d'
+                                : handle === 'false'
+                                  ? '#b91c1c'
+                                  : handle === 'loop_body'
+                                    ? '#0369a1'
+                                    : '#334155',
                             marginBottom: 8,
                           }}
                         >
@@ -3517,6 +4042,8 @@ export function FlowSection() {
                         <div key={n.id} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
                           <div
                             className={`aa-flow-card ${n.kind === 'step' ? 'aa-flow-card--step' : ''} ${
+                              n.kind === 'loop' ? 'aa-flow-card--loop' : ''
+                            } ${
                               selectedNodeId === n.id ? 'selected' : ''
                             } ${state !== 'idle' ? state : ''} ${n.disabled ? 'commented' : ''}`}
                             onClick={(e) => {
@@ -3567,6 +4094,8 @@ export function FlowSection() {
                             </div>
                           )}
                           {n.kind === 'step' && renderFlowBranch(n, 'default', `Step: ${n.label}`)}
+                          {n.kind === 'loop' &&
+                            renderFlowBranch(n, 'loop_body', `Loop: ${n.loopName || n.label}`)}
 
                           <div className="aa-flow-connector" />
                         </div>
@@ -3691,27 +4220,106 @@ export function FlowSection() {
                             <option value="string">string</option>
                             <option value="int">int</option>
                             <option value="list">list</option>
+                            <option value="table">table (CSV / Tabela)</option>
+                            <option value="dictionary">dictionary (Chave/Valor)</option>
                           </select>
                         </div>
                       </div>
 
                       <div className="sei-field">
-                        <label htmlFor="new-var-default">Valor Padrão (Opcional)</label>
-                        <input
-                          id="new-var-default"
-                          className="sei-input"
-                          style={{ fontSize: 12 }}
-                          type={newVarType === 'int' ? 'number' : 'text'}
-                          value={newVarDefault}
-                          onChange={(e) => setNewVarDefault(e.target.value)}
-                          placeholder={
-                            newVarType === 'int'
-                              ? 'Ex.: 10'
-                              : newVarType === 'list'
-                                ? 'Ex.: ["a","b"]'
-                                : 'Ex.: homolog'
-                          }
-                        />
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                          <label htmlFor="new-var-default" style={{ margin: 0 }}>
+                            {newVarType === 'table'
+                              ? 'Dados da Tabela (CSV ou JSON)'
+                              : newVarType === 'dictionary'
+                                ? 'Pares Chave=Valor ou JSON'
+                                : 'Valor Padrão (Opcional)'}
+                          </label>
+                          {newVarType === 'table' && (
+                            <label
+                              className="sei-btn sei-btn-secondary sei-btn-sm"
+                              style={{ cursor: 'pointer', margin: 0, padding: '2px 7px', fontSize: 11 }}
+                            >
+                              <Upload size={11} />
+                              Importar .csv
+                              <input
+                                type="file"
+                                accept=".csv,.txt,.json"
+                                style={{ display: 'none' }}
+                                onChange={(e) => {
+                                  const f = e.target.files?.[0];
+                                  if (!f) return;
+                                  const r = new FileReader();
+                                  r.onload = () => setNewVarDefault(String(r.result || ''));
+                                  r.readAsText(f, 'utf-8');
+                                  e.target.value = '';
+                                }}
+                              />
+                            </label>
+                          )}
+                        </div>
+                        {newVarType === 'table' || newVarType === 'dictionary' ? (
+                          <>
+                            <textarea
+                              id="new-var-default"
+                              className="sei-textarea"
+                              rows={5}
+                              style={{ fontFamily: 'monospace', fontSize: 11 }}
+                              value={newVarDefault}
+                              onChange={(e) => setNewVarDefault(e.target.value)}
+                              placeholder={
+                                newVarType === 'table'
+                                  ? 'Simbolo,Valor,Regra\nBGIA1,320.20,BGI.F.1.VL.R5.LI\nBGIB2,208.40,BGI.F.2.VE.R4.ND'
+                                  : '{"daemon":"tcp:10.0.0.1:7500","env":"QAA"}'
+                              }
+                            />
+                            {newVarType === 'table' && (() => {
+                              const tbl = parseTableData(newVarDefault);
+                              if (tbl.columns.length === 0) return null;
+                              return (
+                                <div className="flow-var-table-preview">
+                                  <table>
+                                    <thead>
+                                      <tr>
+                                        {tbl.columns.map((c) => (
+                                          <th key={c}>{c}</th>
+                                        ))}
+                                      </tr>
+                                    </thead>
+                                    <tbody>
+                                      {tbl.rows.slice(0, 6).map((r, ri) => (
+                                        <tr key={ri}>
+                                          {tbl.columns.map((c) => (
+                                            <td key={c}>{r[c]}</td>
+                                          ))}
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                  <div style={{ fontSize: 10, color: '#64748b', padding: '2px 6px' }}>
+                                    {tbl.rows.length} linha(s) • {tbl.columns.length} coluna(s)
+                                  </div>
+                                </div>
+                              );
+                            })()}
+                          </>
+                        ) : (
+                          <input
+                            id="new-var-default"
+                            className="sei-input"
+                            style={{ fontSize: 12 }}
+                            type={newVarType === 'int' ? 'number' : 'text'}
+                            value={newVarDefault}
+                            onChange={(e) => setNewVarDefault(e.target.value)}
+                            placeholder={
+                              newVarType === 'int'
+                                ? 'Ex.: 10'
+                                : newVarType === 'list'
+                                  ? 'Ex.: ["a","b"]'
+                                  : 'Ex.: homolog'
+                            }
+                          />
+                        )}
                       </div>
 
                       <div className="sei-field">
@@ -3850,29 +4458,123 @@ export function FlowSection() {
                                       <option value="string">string</option>
                                       <option value="int">int</option>
                                       <option value="list">list</option>
+                                      <option value="table">table (CSV / Tabela)</option>
+                                      <option value="dictionary">dictionary (Chave/Valor)</option>
                                     </select>
                                   </div>
                                 </div>
 
                                 <div className="sei-field">
-                                  <label>Valor Padrão</label>
-                                  <input
-                                    className="sei-input"
-                                    style={{ fontSize: 12 }}
-                                    type={v.valueType === 'int' ? 'number' : 'text'}
-                                    value={v.defaultValue}
-                                    onChange={(e) =>
-                                      updateVariable(v.id, { defaultValue: e.target.value })
-                                    }
-                                    placeholder={
-                                      v.valueType === 'int'
-                                        ? 'Ex.: 10'
-                                        : v.valueType === 'list'
-                                          ? 'Ex.: ["a","b"]'
-                                          : 'Opcional'
-                                    }
-                                    disabled={running}
-                                  />
+                                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                                    <label style={{ margin: 0 }}>
+                                      {v.valueType === 'table'
+                                        ? 'Dados da Tabela (CSV / JSON)'
+                                        : v.valueType === 'dictionary'
+                                          ? 'Dicionário (JSON ou chave=valor)'
+                                          : 'Valor Padrão'}
+                                    </label>
+                                    {v.valueType === 'table' && !running && (
+                                      <label
+                                        className="sei-btn sei-btn-secondary sei-btn-sm"
+                                        style={{ cursor: 'pointer', margin: 0, padding: '2px 7px', fontSize: 11 }}
+                                      >
+                                        <Upload size={11} />
+                                        Importar .csv
+                                        <input
+                                          type="file"
+                                          accept=".csv,.txt,.json"
+                                          style={{ display: 'none' }}
+                                          onChange={(e) => {
+                                            const f = e.target.files?.[0];
+                                            if (!f) return;
+                                            const r = new FileReader();
+                                            r.onload = () =>
+                                              updateVariable(v.id, { defaultValue: String(r.result || '') });
+                                            r.readAsText(f, 'utf-8');
+                                            e.target.value = '';
+                                          }}
+                                        />
+                                      </label>
+                                    )}
+                                  </div>
+                                  {v.valueType === 'table' || v.valueType === 'dictionary' ? (
+                                    <>
+                                      <textarea
+                                        className="sei-textarea"
+                                        rows={5}
+                                        style={{ fontFamily: 'monospace', fontSize: 11 }}
+                                        value={v.defaultValue}
+                                        onChange={(e) =>
+                                          updateVariable(v.id, { defaultValue: e.target.value })
+                                        }
+                                        placeholder={
+                                          v.valueType === 'table'
+                                            ? 'Simbolo,Valor,Regra\nBGIA1,320.20,BGI.F.1.VL.R5.LI'
+                                            : '{"chave":"valor"}'
+                                        }
+                                        disabled={running}
+                                      />
+                                      {v.valueType === 'table' && (() => {
+                                        const tbl = parseTableData(v.defaultValue);
+                                        if (tbl.columns.length === 0) return null;
+                                        return (
+                                          <div className="flow-var-table-preview">
+                                            <table>
+                                              <thead>
+                                                <tr>
+                                                  {tbl.columns.map((c) => (
+                                                    <th key={c}>{c}</th>
+                                                  ))}
+                                                </tr>
+                                              </thead>
+                                              <tbody>
+                                                {tbl.rows.slice(0, 8).map((r, ri) => (
+                                                  <tr key={ri}>
+                                                    {tbl.columns.map((c) => (
+                                                      <td key={c}>{r[c]}</td>
+                                                    ))}
+                                                  </tr>
+                                                ))}
+                                              </tbody>
+                                            </table>
+                                            <div style={{ fontSize: 10, color: '#64748b', padding: '2px 6px' }}>
+                                              {tbl.rows.length} linha(s) • {tbl.columns.length} coluna(s) • Ex:{' '}
+                                              <code>{`{{${v.name}[0].${tbl.columns[0]}}}`}</code>
+                                            </div>
+                                          </div>
+                                        );
+                                      })()}
+                                      {v.valueType === 'dictionary' && (() => {
+                                        const dict = parseDictionaryData(v.defaultValue);
+                                        const keys = Object.keys(dict);
+                                        if (keys.length === 0) return null;
+                                        return (
+                                          <div style={{ fontSize: 10.5, color: '#475569', marginTop: 4 }}>
+                                            {keys.length} chave(s):{' '}
+                                            <code>{`{{${v.name}.${keys[0]}}}`}</code>
+                                          </div>
+                                        );
+                                      })()}
+                                    </>
+                                  ) : (
+                                    <input
+                                      className="sei-input"
+                                      style={{ fontSize: 12 }}
+                                      type={v.valueType === 'int' ? 'number' : 'text'}
+                                      value={v.defaultValue}
+                                      onChange={(e) =>
+                                        updateVariable(v.id, { defaultValue: e.target.value })
+                                      }
+                                      placeholder={
+                                        v.valueType === 'int'
+                                          ? 'Ex.: 10'
+                                          : v.valueType === 'list'
+                                            ? 'Ex.: ["a","b"]'
+                                            : 'Opcional'
+                                      }
+                                      disabled={running}
+                                    />
+                                  )}
                                 </div>
 
                                 <div className="sei-field">
@@ -3930,7 +4632,150 @@ export function FlowSection() {
                         />
                       </div>
 
-                      {selectedNode.kind === 'log' ? (
+                      {selectedNode.kind === 'loop' ? (
+                        <>
+                          <div className="sei-field">
+                            <label htmlFor="node-loop-name">Nome do Loop (usado pelo Break)</label>
+                            <input
+                              id="node-loop-name"
+                              className="sei-input"
+                              type="text"
+                              value={selectedNode.loopName}
+                              onChange={(e) => updateNode(selectedNode.id, { loopName: e.target.value })}
+                              placeholder="Ex.: Loop_Validacao_BGI"
+                            />
+                          </div>
+
+                          <div className="sei-field">
+                            <label htmlFor="node-loop-mode">Tipo de Repetição</label>
+                            <select
+                              id="node-loop-mode"
+                              className="sei-select"
+                              value={selectedNode.loopMode}
+                              onChange={(e) =>
+                                updateNode(selectedNode.id, {
+                                  loopMode: e.target.value as LoopMode,
+                                  sourceVariableName: '',
+                                })
+                              }
+                            >
+                              <option value="table">Para cada linha na Tabela (table)</option>
+                              <option value="list">Para cada item na Lista (list)</option>
+                              <option value="dictionary">Para cada chave no Dicionário (dictionary)</option>
+                              <option value="times">Repetir N vezes</option>
+                            </select>
+                          </div>
+
+                          {selectedNode.loopMode === 'times' ? (
+                            <div className="sei-field">
+                              <label htmlFor="node-loop-times">Quantidade de Repetições</label>
+                              <input
+                                id="node-loop-times"
+                                className="sei-input"
+                                type="number"
+                                min={1}
+                                max={10000}
+                                value={selectedNode.timesCount ?? 3}
+                                onChange={(e) =>
+                                  updateNode(selectedNode.id, { timesCount: Number(e.target.value) || 1 })
+                                }
+                              />
+                            </div>
+                          ) : (
+                            <div className="sei-field">
+                              <label htmlFor="node-loop-source">
+                                Variável de Origem ({selectedNode.loopMode})
+                              </label>
+                              <select
+                                id="node-loop-source"
+                                className="sei-select"
+                                value={selectedNode.sourceVariableName}
+                                onChange={(e) =>
+                                  updateNode(selectedNode.id, { sourceVariableName: e.target.value })
+                                }
+                              >
+                                <option value="">Selecione uma variável {selectedNode.loopMode}...</option>
+                                {variables
+                                  .filter((v) => v.name.trim() && v.valueType === selectedNode.loopMode)
+                                  .map((v) => (
+                                    <option key={v.id} value={v.name.trim()}>
+                                      {v.name.trim()} ({v.scope} • {v.valueType})
+                                    </option>
+                                  ))}
+                              </select>
+                            </div>
+                          )}
+
+                          <div className="sei-field">
+                            <label htmlFor="node-loop-item">Nome da variável da linha/item atual</label>
+                            <input
+                              id="node-loop-item"
+                              className="sei-input"
+                              style={{ fontFamily: 'monospace', fontSize: 12 }}
+                              value={selectedNode.itemVariableName}
+                              onChange={(e) =>
+                                updateNode(selectedNode.id, {
+                                  itemVariableName: e.target.value.replace(/[^A-Za-z0-9_]/g, ''),
+                                })
+                              }
+                              placeholder="row"
+                            />
+                            <div style={{ fontSize: 11, color: '#475569', marginTop: 5, lineHeight: 1.5 }}>
+                              {selectedNode.loopMode === 'table' ? (
+                                <>
+                                  Dentro do Loop, acesse colunas com{' '}
+                                  <code>{`{{${selectedNode.itemVariableName || 'row'}.Simbolo}}`}</code>,{' '}
+                                  <code>{`{{${selectedNode.itemVariableName || 'row'}.Valor}}`}</code>, índice com{' '}
+                                  <code>{`{{${selectedNode.itemVariableName || 'row'}_index}}`}</code>.
+                                </>
+                              ) : selectedNode.loopMode === 'dictionary' ? (
+                                <>
+                                  Use <code>{`{{${selectedNode.itemVariableName || 'row'}.key}}`}</code> e{' '}
+                                  <code>{`{{${selectedNode.itemVariableName || 'row'}.value}}`}</code>.
+                                </>
+                              ) : (
+                                <>
+                                  Use <code>{`{{${selectedNode.itemVariableName || 'row'}}}`}</code> e{' '}
+                                  <code>{`{{${selectedNode.itemVariableName || 'row'}_index}}`}</code>.
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        </>
+                      ) : selectedNode.kind === 'break' ? (() => {
+                        const enclosing = getEnclosingLoops(selectedNode.id, nodes, edges);
+                        return (
+                          <>
+                            {enclosing.length === 0 ? (
+                              <div className="sei-alert sei-alert-error" style={{ fontSize: 12 }}>
+                                Este nó Break não está dentro de nenhum Loop. Remova-o ou mova-o para dentro de um Loop.
+                              </div>
+                            ) : (
+                              <div className="sei-field">
+                                <label htmlFor="node-break-target">Qual Loop interromper?</label>
+                                <select
+                                  id="node-break-target"
+                                  className="sei-select"
+                                  value={selectedNode.targetLoopId}
+                                  onChange={(e) =>
+                                    updateNode(selectedNode.id, { targetLoopId: e.target.value })
+                                  }
+                                >
+                                  {enclosing.map((lp, idx) => (
+                                    <option key={lp.id} value={lp.id}>
+                                      {lp.loopName || lp.label}
+                                      {idx === 0 ? ' (mais interno)' : ''}
+                                    </option>
+                                  ))}
+                                </select>
+                                <div style={{ fontSize: 11, color: '#64748b', marginTop: 4 }}>
+                                  Ao executar este nó, o Loop selecionado é encerrado imediatamente e o fluxo segue para o próximo passo após ele.
+                                </div>
+                              </div>
+                            )}
+                          </>
+                        );
+                      })() : selectedNode.kind === 'log' ? (
                         <>
                           <div className="sei-field">
                             <label htmlFor="node-log-agent">API Agente (Opcional)</label>
@@ -4563,7 +5408,7 @@ export function FlowSection() {
                           </div>
 
                           <div className="sei-field">
-                            <label htmlFor="node-db-outvar">Salvar resultado na variável (opcional)</label>
+                            <label htmlFor="node-db-outvar">Salvar resultado na variável (somente Table, opcional)</label>
                             <select
                               id="node-db-outvar"
                               className="sei-select"
@@ -4572,15 +5417,37 @@ export function FlowSection() {
                                 updateNode(selectedNode.id, { outputVariableName: e.target.value })
                               }
                             >
-                              <option value="">Não salvar resultado (ex.: apenas INSERT)</option>
+                              <option value="">Não salvar resultado (ex.: apenas INSERT/DELETE)</option>
                               {variables
-                                .filter((v) => v.name.trim())
+                                .filter((v) => v.name.trim() && v.valueType === 'table')
                                 .map((v) => (
                                   <option key={v.id} value={v.name.trim()}>
-                                    {v.name.trim()} ({v.scope} • {v.valueType})
+                                    {v.name.trim()} ({v.scope} • table)
                                   </option>
                                 ))}
                             </select>
+                            {variables.filter((v) => v.name.trim() && v.valueType === 'table').length === 0 && (
+                              <div style={{ fontSize: 11, color: '#64748b', marginTop: 4, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                                <span>Crie uma variável do tipo <strong>table</strong> para armazenar o resultado.</span>
+                                <button
+                                  type="button"
+                                  className="sei-btn sei-btn-secondary sei-btn-sm"
+                                  style={{ padding: '2px 7px', fontSize: 11, whiteSpace: 'nowrap' }}
+                                  onClick={() => {
+                                    const nextNum = variables.length + 1;
+                                    setNewVarName(`TBL_${nextNum}`);
+                                    setNewVarScope('internal');
+                                    setNewVarType('table');
+                                    setNewVarDefault('');
+                                    setNewVarDesc('');
+                                    setAddingVariable(true);
+                                    setInspectorTab('variables');
+                                  }}
+                                >
+                                  + Criar Table
+                                </button>
+                              </div>
+                            )}
                           </div>
 
                           <div className="sei-field">
