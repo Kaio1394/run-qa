@@ -63,7 +63,7 @@ import {
   WorkflowExecutionStatus,
 } from '../api/client';
 
-type NodeKind = 'log' | 'script' | 'http' | 'file' | 'if' | 'tibco' | 'db' | 'assert' | 'try_catch';
+type NodeKind = 'log' | 'script' | 'http' | 'file' | 'if' | 'tibco' | 'db' | 'assert' | 'try_catch' | 'subflow';
 type LogMode = 'append' | 'overwrite';
 type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 type ScriptShell = 'auto' | 'bash' | 'powershell' | 'cmd';
@@ -204,6 +204,13 @@ interface TryCatchNodeData extends BaseNodeData {
   failExecutionOnCatch?: boolean;
 }
 
+interface SubflowNodeData extends BaseNodeData {
+  kind: 'subflow';
+  targetWorkflowId: string;
+  inputValues: Record<string, string>;
+  outputMappings?: Record<string, string>;
+}
+
 type FlowNodeData =
   | LogNodeData
   | ScriptNodeData
@@ -213,7 +220,8 @@ type FlowNodeData =
   | TibcoNodeData
   | DbNodeData
   | AssertNodeData
-  | TryCatchNodeData;
+  | TryCatchNodeData
+  | SubflowNodeData;
 
 interface FlowEdge {
   id: string;
@@ -855,6 +863,17 @@ export function FlowSection() {
                 overwrite: true,
                 outputVariableName: '',
               }
+            : kind === 'subflow'
+              ? {
+                  id,
+                  kind: 'subflow',
+                  label: t('node.subflow.title'),
+                  x,
+                  y,
+                  targetWorkflowId: '',
+                  inputValues: {},
+                  outputMappings: {},
+                }
             : kind === 'try_catch'
               ? {
                   id,
@@ -983,6 +1002,7 @@ export function FlowSection() {
       | Partial<DbNodeData>
       | Partial<AssertNodeData>
       | Partial<TryCatchNodeData>
+      | Partial<SubflowNodeData>
   ) => {
     setNodes((prev) =>
       prev.map((n) => (n.id === id ? ({ ...n, ...patch } as FlowNodeData) : n))
@@ -1077,7 +1097,8 @@ export function FlowSection() {
       kind === 'tibco' ||
       kind === 'db' ||
       kind === 'assert' ||
-      kind === 'try_catch'
+      kind === 'try_catch' ||
+      kind === 'subflow'
     ) {
       const coords = getStageCoords(e.clientX, e.clientY);
       addNodeAt(kind, Math.max(16, coords.x - NODE_WIDTH / 2), Math.max(16, coords.y - NODE_HEIGHT / 2));
@@ -1240,6 +1261,7 @@ export function FlowSection() {
           n.kind === 'db' ||
           n.kind === 'assert' ||
           n.kind === 'try_catch' ||
+          n.kind === 'subflow' ||
           (n.kind === 'log' && Boolean(n.message?.trim())))
     );
     if (!hasRunnableWork) {
@@ -1269,6 +1291,14 @@ export function FlowSection() {
             setEditorError('Informe o caminho do arquivo/pasta na condição de arquivo do nó "IF".');
             return;
           }
+        }
+      }
+      if (node.kind === 'subflow') {
+        const target = savedWorkflows.find((w) => w.id === node.targetWorkflowId);
+        if (!target) {
+          setSelectedNodeId(node.id);
+          setEditorError('Selecione um fluxo salvo no nó "Chamar Fluxo".');
+          return;
         }
       }
       if (node.kind === 'assert') {
@@ -1356,66 +1386,6 @@ export function FlowSection() {
       }
     }
 
-    const ordered = topologicalOrder(nodes, edges);
-    const incomingLogByNode = new Map<string, { logPath: string; logMode: LogMode }>();
-    const hasBranchingNode = nodes.some((n) => n.kind === 'if' || n.kind === 'try_catch');
-    const incomingCount = new Map<string, number>();
-    for (const n of nodes) incomingCount.set(n.id, 0);
-    for (const e of edges) {
-      if (incomingCount.has(e.target)) {
-        incomingCount.set(e.target, (incomingCount.get(e.target) ?? 0) + 1);
-      }
-    }
-    const activeNodeIds = new Set<string>(
-      hasBranchingNode
-        ? nodes.filter((n) => (incomingCount.get(n.id) ?? 0) === 0).map((n) => n.id)
-        : nodes.map((n) => n.id)
-    );
-    const activateOutgoing = (sourceId: string, handleFilter?: EdgeSourceHandle) => {
-      for (const e of edges) {
-        if (e.source !== sourceId) continue;
-        if (handleFilter && (e.sourceHandle ?? 'default') !== handleFilter) continue;
-        activeNodeIds.add(e.target);
-      }
-    };
-
-    const collectReachable = (startIds: string[]): Set<string> => {
-      const seen = new Set<string>();
-      const queue = [...startIds];
-      while (queue.length > 0) {
-        const cur = queue.shift()!;
-        if (seen.has(cur)) continue;
-        seen.add(cur);
-        for (const e of edges) {
-          if (e.source === cur && !seen.has(e.target)) {
-            queue.push(e.target);
-          }
-        }
-      }
-      return seen;
-    };
-
-    const tryOwnerByNode = new Map<string, TryCatchNodeData>();
-
-    // Prepare runtime variables (Internal + Input defaults + Output fallbacks)
-    const runtimeVars: Record<string, string> = {};
-    const writableVarNames = new Set<string>();
-    const initialCaptured: Record<string, string> = {};
-    for (const v of variables) {
-      const cleanName = v.name.trim();
-      if (!cleanName) continue;
-      if (v.scope === 'input' || v.scope === 'internal') {
-        runtimeVars[cleanName] = v.defaultValue;
-      }
-      if (v.scope === 'internal' || v.scope === 'output') {
-        writableVarNames.add(cleanName);
-        if (v.defaultValue) {
-          initialCaptured[cleanName] = v.defaultValue;
-        }
-      }
-    }
-    setCapturedOutputs(initialCaptured);
-
     cancelRequestedRef.current = false;
     activeRunRef.current = null;
     setRunning(true);
@@ -1424,13 +1394,6 @@ export function FlowSection() {
     setLastExecution(null);
 
     let accumulatedOutput = '';
-    if (Object.keys(runtimeVars).length > 0) {
-      accumulatedOutput += `[Variáveis Iniciais] ${Object.entries(runtimeVars)
-        .map(([k, val]) => `${k}=${val}`)
-        .join(', ')}\n`;
-    }
-    setConsoleLog(accumulatedOutput);
-
     const runStartedAt = Date.now();
     let auditExecutionId: string | null = null;
     let finalAuditStatus: WorkflowExecutionStatus = 'SUCCEEDED';
@@ -1446,56 +1409,153 @@ export function FlowSection() {
       // Non-blocking if audit endpoint is unreachable
     }
 
-    const handleNodeFailure = (failedNode: FlowNodeData, errMsg: string): boolean => {
-      setNodeStates((prev) => ({ ...prev, [failedNode.id]: 'failed' }));
-      const ownerTry = tryOwnerByNode.get(failedNode.id);
-      if (ownerTry) {
-        accumulatedOutput += `\n[Try / Catch • ${ownerTry.label}] Erro capturado em "${failedNode.label}": ${errMsg}\n→ Desviando execução para o ramo Catch...\n`;
-        const updatedErrVars: Record<string, string> = {};
-        const errVar = ownerTry.errorVariableName?.trim();
-        if (errVar) {
-          updatedErrVars[errVar] = errMsg;
+    const _setNodeStatesOuter = setNodeStates;
+    const _setCapturedOutputsOuter = setCapturedOutputs;
+
+    const executeGraph = async (
+      graphNodes: FlowNodeData[],
+      graphEdges: FlowEdge[],
+      graphVars: FlowVariable[],
+      inputOverrides: Record<string, string>,
+      depth: number,
+      isRoot: boolean
+    ): Promise<{ ok: boolean; error?: string; outputs: Record<string, string> }> => {
+      const nodes = graphNodes;
+      const edges = graphEdges;
+      const variables = graphVars;
+      const setNodeStates: typeof _setNodeStatesOuter = isRoot ? _setNodeStatesOuter : () => {};
+      const setCapturedOutputs: typeof _setCapturedOutputsOuter = isRoot ? _setCapturedOutputsOuter : () => {};
+
+      const ordered = topologicalOrder(nodes, edges);
+      const incomingLogByNode = new Map<string, { logPath: string; logMode: LogMode }>();
+      const hasBranchingNode = nodes.some((n) => n.kind === 'if' || n.kind === 'try_catch');
+      const incomingCount = new Map<string, number>();
+      for (const n of nodes) incomingCount.set(n.id, 0);
+      for (const e of edges) {
+        if (incomingCount.has(e.target)) {
+          incomingCount.set(e.target, (incomingCount.get(e.target) ?? 0) + 1);
         }
-        const nodeVar = ownerTry.failedNodeVariableName?.trim();
-        if (nodeVar) {
-          updatedErrVars[nodeVar] = failedNode.label;
+      }
+      const activeNodeIds = new Set<string>(
+        hasBranchingNode
+          ? nodes.filter((n) => (incomingCount.get(n.id) ?? 0) === 0).map((n) => n.id)
+          : nodes.map((n) => n.id)
+      );
+      const activateOutgoing = (sourceId: string, handleFilter?: EdgeSourceHandle) => {
+        for (const e of edges) {
+          if (e.source !== sourceId) continue;
+          if (handleFilter && (e.sourceHandle ?? 'default') !== handleFilter) continue;
+          activeNodeIds.add(e.target);
         }
-        if (Object.keys(updatedErrVars).length > 0) {
-          Object.assign(runtimeVars, updatedErrVars);
-          setCapturedOutputs((prev) => ({ ...prev, ...updatedErrVars }));
-          accumulatedOutput += `[Variáveis de Erro] ${Object.entries(updatedErrVars)
-            .map(([k, val]) => `${k}=${val.length > 100 ? `${val.slice(0, 100)}...` : val}`)
-            .join(', ')}\n`;
-        }
-        // Cancel remaining nodes inside this Try branch
-        for (const [nid, owner] of tryOwnerByNode.entries()) {
-          if (owner.id === ownerTry.id) {
-            activeNodeIds.delete(nid);
+      };
+
+      const collectReachable = (startIds: string[]): Set<string> => {
+        const seen = new Set<string>();
+        const queue = [...startIds];
+        while (queue.length > 0) {
+          const cur = queue.shift()!;
+          if (seen.has(cur)) continue;
+          seen.add(cur);
+          for (const e of edges) {
+            if (e.source === cur && !seen.has(e.target)) {
+              queue.push(e.target);
+            }
           }
         }
-        if (ownerTry.failExecutionOnCatch) {
-          finalAuditStatus = 'FAILED';
-          finalAuditError = errMsg;
+        return seen;
+      };
+
+      const tryOwnerByNode = new Map<string, TryCatchNodeData>();
+
+      // Prepare runtime variables (Internal + Input defaults/overrides + Output fallbacks)
+      const runtimeVars: Record<string, string> = {};
+      const writableVarNames = new Set<string>();
+      const initialCaptured: Record<string, string> = {};
+      for (const v of variables) {
+        const cleanName = v.name.trim();
+        if (!cleanName) continue;
+        if (v.scope === 'input') {
+          runtimeVars[cleanName] = Object.prototype.hasOwnProperty.call(inputOverrides, cleanName)
+            ? inputOverrides[cleanName]
+            : v.defaultValue;
+        } else if (v.scope === 'internal') {
+          runtimeVars[cleanName] = v.defaultValue;
         }
-        activateOutgoing(ownerTry.id, 'false');
-        setConsoleLog(accumulatedOutput);
-        return true;
+        if (v.scope === 'internal' || v.scope === 'output') {
+          writableVarNames.add(cleanName);
+          if (v.defaultValue) {
+            initialCaptured[cleanName] = v.defaultValue;
+          }
+        }
+      }
+      if (isRoot) {
+        setCapturedOutputs(initialCaptured);
       }
 
-      finalAuditStatus = 'FAILED';
-      finalAuditError = errMsg;
-      setEditorError(errMsg);
-      accumulatedOutput += `\n[ERRO • ${failedNode.label}] ${errMsg}\n`;
-      setConsoleLog(accumulatedOutput);
-      return false;
-    };
+      if (Object.keys(runtimeVars).length > 0) {
+        const prefix = isRoot ? '[Variáveis Iniciais]' : `[Subfluxo Nível ${depth} • Variáveis]`;
+        accumulatedOutput += `${prefix} ${Object.entries(runtimeVars)
+          .map(([k, val]) => `${k}=${val}`)
+          .join(', ')}\n`;
+        setConsoleLog(accumulatedOutput);
+      }
 
-    const visitedNodes = new Set<string>();
-    try {
+      let graphFailedError: string | null = null;
+
+      const handleNodeFailure = (failedNode: FlowNodeData, errMsg: string): boolean => {
+        setNodeStates((prev) => ({ ...prev, [failedNode.id]: 'failed' }));
+        const ownerTry = tryOwnerByNode.get(failedNode.id);
+        if (ownerTry) {
+          accumulatedOutput += `\n[Try / Catch • ${ownerTry.label}] Erro capturado em "${failedNode.label}": ${errMsg}\n→ Desviando execução para o ramo Catch...\n`;
+          const updatedErrVars: Record<string, string> = {};
+          const errVar = ownerTry.errorVariableName?.trim();
+          if (errVar) {
+            updatedErrVars[errVar] = errMsg;
+          }
+          const nodeVar = ownerTry.failedNodeVariableName?.trim();
+          if (nodeVar) {
+            updatedErrVars[nodeVar] = failedNode.label;
+          }
+          if (Object.keys(updatedErrVars).length > 0) {
+            Object.assign(runtimeVars, updatedErrVars);
+            setCapturedOutputs((prev) => ({ ...prev, ...updatedErrVars }));
+            accumulatedOutput += `[Variáveis de Erro] ${Object.entries(updatedErrVars)
+              .map(([k, val]) => `${k}=${val.length > 100 ? `${val.slice(0, 100)}...` : val}`)
+              .join(', ')}\n`;
+          }
+          for (const [nid, owner] of tryOwnerByNode.entries()) {
+            if (owner.id === ownerTry.id) {
+              activeNodeIds.delete(nid);
+            }
+          }
+          if (ownerTry.failExecutionOnCatch) {
+            graphFailedError = errMsg;
+            if (isRoot) {
+              finalAuditStatus = 'FAILED';
+              finalAuditError = errMsg;
+            }
+          }
+          activateOutgoing(ownerTry.id, 'false');
+          setConsoleLog(accumulatedOutput);
+          return true;
+        }
+
+        graphFailedError = errMsg;
+        if (isRoot) {
+          finalAuditStatus = 'FAILED';
+          finalAuditError = errMsg;
+          setEditorError(errMsg);
+        }
+        accumulatedOutput += `\n[ERRO • ${failedNode.label}] ${errMsg}\n`;
+        setConsoleLog(accumulatedOutput);
+        return false;
+      };
+
+      const visitedNodes = new Set<string>();
       while (true) {
         if (cancelRequestedRef.current) {
-          finalAuditStatus = 'CANCELLED';
-          break;
+          if (isRoot) finalAuditStatus = 'CANCELLED';
+          return { ok: false, error: 'Execução cancelada.', outputs: runtimeVars };
         }
 
         const node = ordered.find((n) => activeNodeIds.has(n.id) && !visitedNodes.has(n.id));
@@ -1514,6 +1574,67 @@ export function FlowSection() {
         setNodeStates((prev) => ({ ...prev, [node.id]: 'running' }));
 
         try {
+        if (node.kind === 'subflow') {
+          if (depth >= 10) {
+            throw new Error('Limite máximo de aninhamento de subfluxos (10) atingido.');
+          }
+          const targetWf = savedWorkflows.find((w) => w.id === node.targetWorkflowId);
+          if (!targetWf) {
+            throw new Error(`Fluxo alvo não encontrado (id=${node.targetWorkflowId}).`);
+          }
+          const subGraph = parseWorkflowGraph(targetWf.nodesJson);
+          const resolvedInputs: Record<string, string> = {};
+          const subInputVars = subGraph.variables.filter((v) => v.scope === 'input' && v.name.trim());
+          for (const iv of subInputVars) {
+            const vName = iv.name.trim();
+            const rawPassed = node.inputValues?.[vName];
+            resolvedInputs[vName] =
+              rawPassed !== undefined && rawPassed !== ''
+                ? substituteVariables(rawPassed, runtimeVars)
+                : iv.defaultValue;
+          }
+
+          accumulatedOutput += `\n===== [Subfluxo • ${node.label}] Iniciando "${targetWf.name}" =====\n`;
+          setConsoleLog(accumulatedOutput);
+
+          const subRes = await executeGraph(
+            subGraph.nodes,
+            subGraph.edges,
+            subGraph.variables,
+            resolvedInputs,
+            depth + 1,
+            false
+          );
+
+          accumulatedOutput += `===== [Subfluxo • ${node.label}] Fim de "${targetWf.name}" (${subRes.ok ? 'OK' : 'FALHOU'}) =====\n`;
+
+          if (!subRes.ok) {
+            throw new Error(subRes.error || `Subfluxo "${targetWf.name}" falhou.`);
+          }
+
+          const mappedOut: Record<string, string> = {};
+          if (node.outputMappings) {
+            for (const [childOutName, parentVarName] of Object.entries(node.outputMappings)) {
+              const cleanParent = parentVarName?.trim();
+              if (cleanParent && Object.prototype.hasOwnProperty.call(subRes.outputs, childOutName)) {
+                mappedOut[cleanParent] = subRes.outputs[childOutName];
+              }
+            }
+          }
+          if (Object.keys(mappedOut).length > 0) {
+            Object.assign(runtimeVars, mappedOut);
+            setCapturedOutputs((prev) => ({ ...prev, ...mappedOut }));
+            accumulatedOutput += `[Outputs do Subfluxo] ${Object.entries(mappedOut)
+              .map(([k, val]) => `${k}=${val.length > 80 ? `${val.slice(0, 80)}...` : val}`)
+              .join(', ')}\n`;
+          }
+
+          setConsoleLog(accumulatedOutput);
+          setNodeStates((prev) => ({ ...prev, [node.id]: 'succeeded' }));
+          activateOutgoing(node.id);
+          continue;
+        }
+
         if (node.kind === 'try_catch') {
           const tryStarts = edges
             .filter((e) => e.source === node.id && (e.sourceHandle ?? 'default') === 'true')
@@ -1887,44 +2008,7 @@ export function FlowSection() {
           continue;
         }
 
-        if (node.kind === 'db') {
-        const conn = dbConnections.find((c) => c.id === node.connectionId);
-        if (!conn) {
-          setSelectedNodeId(node.id);
-          setEditorError('Selecione uma conexão ativa no nó "Banco de Dados (SQL)" (cadastre no menu Bancos de Dados).');
-          return;
-        }
-        if (!node.query.trim()) {
-          setSelectedNodeId(node.id);
-          setEditorError('Informe a query SQL no nó "Banco de Dados (SQL)".');
-          return;
-        }
-      }
-      if (node.kind === 'tibco') {
-        const agent = agents.find((a) => a.id === node.selectedAgentId);
-        if (!agent) {
-          setSelectedNodeId(node.id);
-          setEditorError('Selecione uma API Agente ativa no nó "TIBCO Rendezvous".');
-          return;
-        }
-        const tpl = tibcoTemplates.find((t) => t.id === node.templateId);
-        if (!tpl) {
-          setSelectedNodeId(node.id);
-          setEditorError('Selecione um Template TIBCO salvo no nó "TIBCO Rendezvous" (cadastre no menu Templates TIBCO).');
-          return;
-        }
-        if (node.csvSource === 'path' && !node.csvPath.trim()) {
-          setSelectedNodeId(node.id);
-          setEditorError('Informe o caminho do arquivo CSV de massa no nó "TIBCO Rendezvous".');
-          return;
-        }
-        if (node.csvSource === 'content' && !node.csvContent.trim()) {
-          setSelectedNodeId(node.id);
-          setEditorError('Informe ou carregue o conteúdo CSV de massa no nó "TIBCO Rendezvous".');
-          return;
-        }
-      }
-      if (node.kind === 'file') {
+        if (node.kind === 'file') {
           const agent = agents.find((a) => a.id === node.selectedAgentId)!;
           const baseUrl = resolveAgentBaseUrl(agent);
           const resolvedPath = substituteVariables(node.path.trim(), runtimeVars);
@@ -2323,6 +2407,16 @@ export function FlowSection() {
           if (!caught) break;
         }
       }
+
+      return {
+        ok: graphFailedError === null,
+        error: graphFailedError ?? undefined,
+        outputs: runtimeVars,
+      };
+    };
+
+    try {
+      await executeGraph(nodes, edges, variables, {}, 0, true);
     } catch (err) {
       finalAuditStatus = 'FAILED';
       finalAuditError = err instanceof Error ? err.message : 'Erro ao executar fluxo.';
@@ -2780,6 +2874,31 @@ export function FlowSection() {
               <div
                 className="flow-palette-item"
                 draggable={!running}
+                onDragStart={(e) => handlePaletteDragStart(e, 'subflow')}
+              >
+                <GripVertical size={15} color="#94a3b8" />
+                <div className="flow-node-icon flow-node-icon--subflow">
+                  <Workflow size={15} />
+                </div>
+                <div className="flow-palette-item-info">
+                  <div className="flow-palette-item-title">{t('node.subflow.title')}</div>
+                  <div className="flow-palette-item-desc">{t('node.subflow.desc')}</div>
+                </div>
+                <button
+                  type="button"
+                  className="sei-btn sei-btn-secondary sei-btn-sm"
+                  style={{ padding: '4px 6px' }}
+                  onClick={() => addNodeAt('subflow', 240 + nodes.length * 40, 220 + nodes.length * 30)}
+                  disabled={running}
+                  title={t('node.subflow.title')}
+                >
+                  <Plus size={13} />
+                </button>
+              </div>
+
+              <div
+                className="flow-palette-item"
+                draggable={!running}
                 onDragStart={(e) => handlePaletteDragStart(e, 'try_catch')}
               >
                 <GripVertical size={15} color="#94a3b8" />
@@ -3131,6 +3250,8 @@ export function FlowSection() {
                                   ? 'flow-node-icon--http'
                                   : node.kind === 'file'
                                     ? 'flow-node-icon--file'
+                                    : node.kind === 'subflow'
+                                      ? 'flow-node-icon--subflow'
                                     : node.kind === 'try_catch'
                                       ? 'flow-node-icon--try_catch'
                                     : node.kind === 'assert'
@@ -3150,6 +3271,8 @@ export function FlowSection() {
                               <Globe size={16} />
                             ) : node.kind === 'file' ? (
                               <FolderOpen size={16} />
+                            ) : node.kind === 'subflow' ? (
+                              <Workflow size={16} />
                             ) : node.kind === 'try_catch' ? (
                               <ShieldAlert size={16} />
                             ) : node.kind === 'assert' ? (
@@ -3190,6 +3313,8 @@ export function FlowSection() {
                                   ? `${t('node.http.type')} ${node.method}`
                                   : node.kind === 'file'
                                     ? FILE_ACTION_LABELS[node.action]
+                                    : node.kind === 'subflow'
+                                      ? t('node.subflow.type')
                                     : node.kind === 'try_catch'
                                       ? t('node.try_catch.type')
                                     : node.kind === 'assert'
@@ -3246,6 +3371,16 @@ export function FlowSection() {
                               <span>
                                 {node.outputVariableName ? `→ ${node.outputVariableName}` : node.action}
                               </span>
+                            </div>
+                          </>
+                        ) : node.kind === 'subflow' ? (
+                          <>
+                            <div className="flow-node-preview">
+                              {savedWorkflows.find((w) => w.id === node.targetWorkflowId)?.name || '(selecione fluxo)'}
+                            </div>
+                            <div className="flow-node-meta">
+                              <span>{Object.keys(node.inputValues || {}).length} input(s)</span>
+                              <span>{Object.keys(node.outputMappings || {}).length} output(s)</span>
                             </div>
                           </>
                         ) : node.kind === 'try_catch' ? (
@@ -3792,7 +3927,161 @@ export function FlowSection() {
                             )}
                           </div>
                         </>
-                      ) : selectedNode.kind === 'try_catch' ? (
+                      ) : selectedNode.kind === 'subflow' ? (() => {
+                        const availableTargets = savedWorkflows.filter((w) => w.id !== currentWorkflowId);
+                        const chosenWf = savedWorkflows.find((w) => w.id === selectedNode.targetWorkflowId);
+                        const subGraph = chosenWf ? parseWorkflowGraph(chosenWf.nodesJson) : null;
+                        const subInputs = subGraph
+                          ? subGraph.variables.filter((v) => v.scope === 'input' && v.name.trim())
+                          : [];
+                        const subOutputs = subGraph
+                          ? subGraph.variables.filter((v) => v.scope === 'output' && v.name.trim())
+                          : [];
+
+                        return (
+                          <>
+                            <div className="sei-field">
+                              <label htmlFor="node-subflow-target">Fluxo a ser chamado</label>
+                              <select
+                                id="node-subflow-target"
+                                className="sei-select"
+                                value={selectedNode.targetWorkflowId}
+                                onChange={(e) => {
+                                  const nextId = e.target.value;
+                                  const nextWf = savedWorkflows.find((w) => w.id === nextId);
+                                  const nextInputs: Record<string, string> = {};
+                                  if (nextWf) {
+                                    const g = parseWorkflowGraph(nextWf.nodesJson);
+                                    for (const iv of g.variables) {
+                                      if (iv.scope === 'input' && iv.name.trim()) {
+                                        nextInputs[iv.name.trim()] =
+                                          selectedNode.inputValues?.[iv.name.trim()] ?? iv.defaultValue ?? '';
+                                      }
+                                    }
+                                  }
+                                  updateNode(selectedNode.id, {
+                                    targetWorkflowId: nextId,
+                                    label: nextWf ? nextWf.name : t('node.subflow.title'),
+                                    inputValues: nextInputs,
+                                    outputMappings: {},
+                                  });
+                                }}
+                              >
+                                <option value="">Selecione um workflow salvo...</option>
+                                {availableTargets.map((w) => (
+                                  <option key={w.id} value={w.id}>
+                                    {w.name}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+
+                            {chosenWf && (
+                              <>
+                                <div
+                                  style={{
+                                    border: '1px solid #cbd5e1',
+                                    borderRadius: 8,
+                                    padding: 10,
+                                    background: '#f8fafc',
+                                    display: 'grid',
+                                    gap: 8,
+                                  }}
+                                >
+                                  <strong style={{ fontSize: 12, color: '#003366' }}>
+                                    Variáveis de Input ({subInputs.length})
+                                  </strong>
+                                  {subInputs.length === 0 ? (
+                                    <div style={{ fontSize: 12, color: '#64748b' }}>
+                                      Este fluxo não possui variáveis de <code>Input</code> declaradas.
+                                    </div>
+                                  ) : (
+                                    subInputs.map((iv) => {
+                                      const vName = iv.name.trim();
+                                      return (
+                                        <div key={iv.id} className="sei-field">
+                                          <label>
+                                            {vName}{' '}
+                                            <span style={{ fontWeight: 400, color: '#64748b' }}>
+                                              ({iv.valueType} • aceita {'{{VAR}}'})
+                                            </span>
+                                          </label>
+                                          <input
+                                            className="sei-input"
+                                            type="text"
+                                            value={selectedNode.inputValues?.[vName] ?? ''}
+                                            onChange={(e) =>
+                                              updateNode(selectedNode.id, {
+                                                inputValues: {
+                                                  ...(selectedNode.inputValues || {}),
+                                                  [vName]: e.target.value,
+                                                },
+                                              })
+                                            }
+                                            placeholder={iv.defaultValue || `Valor ou {{VARIAVEL}}`}
+                                          />
+                                        </div>
+                                      );
+                                    })
+                                  )}
+                                </div>
+
+                                <div
+                                  style={{
+                                    border: '1px solid #cbd5e1',
+                                    borderRadius: 8,
+                                    padding: 10,
+                                    background: '#f8fafc',
+                                    display: 'grid',
+                                    gap: 8,
+                                  }}
+                                >
+                                  <strong style={{ fontSize: 12, color: '#15803d' }}>
+                                    Mapeamento de Outputs ({subOutputs.length})
+                                  </strong>
+                                  {subOutputs.length === 0 ? (
+                                    <div style={{ fontSize: 12, color: '#64748b' }}>
+                                      Este fluxo não expõe variáveis de <code>Output</code>.
+                                    </div>
+                                  ) : (
+                                    subOutputs.map((ov) => {
+                                      const oName = ov.name.trim();
+                                      return (
+                                        <div key={ov.id} className="sei-field">
+                                          <label>
+                                            Output <code>{oName}</code> → salvar na variável do fluxo atual
+                                          </label>
+                                          <select
+                                            className="sei-select"
+                                            value={selectedNode.outputMappings?.[oName] || ''}
+                                            onChange={(e) =>
+                                              updateNode(selectedNode.id, {
+                                                outputMappings: {
+                                                  ...(selectedNode.outputMappings || {}),
+                                                  [oName]: e.target.value,
+                                                },
+                                              })
+                                            }
+                                          >
+                                            <option value="">Ignorar este output</option>
+                                            {variables
+                                              .filter((v) => v.name.trim())
+                                              .map((v) => (
+                                                <option key={v.id} value={v.name.trim()}>
+                                                  {v.name.trim()} ({v.scope} • {v.valueType})
+                                                </option>
+                                              ))}
+                                          </select>
+                                        </div>
+                                      );
+                                    })
+                                  )}
+                                </div>
+                              </>
+                            )}
+                          </>
+                        );
+                      })() : selectedNode.kind === 'try_catch' ? (
                         <>
                           <div className="sei-alert sei-alert-info" style={{ fontSize: 12 }}>
                             Ligue a saída verde <strong>Try</strong> nos nós que deseja proteger e a saída vermelha{' '}

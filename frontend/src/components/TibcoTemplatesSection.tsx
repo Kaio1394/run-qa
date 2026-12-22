@@ -1,5 +1,5 @@
 import { ChangeEvent, FormEvent, useCallback, useEffect, useState } from 'react';
-import { FileJson, Pencil, Plus, Radio, Save, Tag, Trash2, Upload, X } from 'lucide-react';
+import { Download, FileJson, Pencil, Plus, Radio, Save, Tag, Trash2, Upload, X } from 'lucide-react';
 import { ActionMenu } from './ActionMenu';
 import {
   createTibcoTemplate,
@@ -267,6 +267,8 @@ function TibcoTagsPreviewTable({ configJson, onChangeJson }: TibcoTagsPreviewTab
 
 export function TibcoTemplatesSection() {
   const [templates, setTemplates] = useState<TibcoTemplateDto[]>([]);
+  const [selectedIds, setSelectedIds] = useState<Record<string, boolean>>({});
+  const [importingBatch, setImportingBatch] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
@@ -408,6 +410,123 @@ export function TibcoTemplatesSection() {
     }
   };
 
+  const downloadJsonFile = (filename: string, payload: unknown) => {
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleExportSingle = (tpl: TibcoTemplateDto) => {
+    const safeName = tpl.name.replace(/[^a-zA-Z0-9_-]+/g, '_');
+    downloadJsonFile(`${safeName}.tibco-template.json`, {
+      format: 'run-qa-tibco-templates',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      templates: [
+        {
+          name: tpl.name,
+          description: tpl.description || '',
+          configJson: tpl.configJson,
+        },
+      ],
+    });
+  };
+
+  const handleExportBatch = (onlySelected: boolean) => {
+    const list = onlySelected ? templates.filter((t) => selectedIds[t.id]) : templates;
+    if (list.length === 0) {
+      setError('Nenhum template selecionado para exportar.');
+      return;
+    }
+    const dateStr = new Date().toISOString().slice(0, 10);
+    downloadJsonFile(`run-qa-tibco-templates-${dateStr}.json`, {
+      format: 'run-qa-tibco-templates',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      templates: list.map((t) => ({
+        name: t.name,
+        description: t.description || '',
+        configJson: t.configJson,
+      })),
+    });
+    setSuccess(`${list.length} template(s) TIBCO exportado(s) com sucesso.`);
+  };
+
+  const handleImportBackup = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setError(null);
+    setSuccess(null);
+    setImportingBatch(true);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const incoming: Array<{ name: string; description?: string; configJson: string }> = [];
+
+      if (Array.isArray(parsed?.templates)) {
+        for (const item of parsed.templates) {
+          if (item?.name && item?.configJson) {
+            incoming.push({
+              name: String(item.name).trim(),
+              description: item.description ? String(item.description) : undefined,
+              configJson:
+                typeof item.configJson === 'string' ? item.configJson : JSON.stringify(item.configJson, null, 2),
+            });
+          }
+        }
+      } else if (parsed?.tibcoConfig || parsed?.messages) {
+        // Direct raw TIBCO config JSON file
+        incoming.push({
+          name: file.name.replace(/\.json$/i, ''),
+          configJson: JSON.stringify(parsed, null, 2),
+        });
+      }
+
+      if (incoming.length === 0) {
+        throw new Error('Arquivo JSON não contém templates TIBCO válidos.');
+      }
+
+      let importedCount = 0;
+      const skipped: string[] = [];
+      for (const item of incoming) {
+        try {
+          await createTibcoTemplate(item);
+          importedCount++;
+        } catch {
+          skipped.push(item.name);
+        }
+      }
+
+      await loadTemplates();
+      setSuccess(
+        `${importedCount} template(s) importado(s) com sucesso.` +
+          (skipped.length > 0 ? ` Ignorados (já existentes/inválidos): ${skipped.join(', ')}.` : '')
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Erro ao importar templates TIBCO.');
+    } finally {
+      setImportingBatch(false);
+    }
+  };
+
+  const selectedCount = templates.filter((t) => selectedIds[t.id]).length;
+  const allSelected = templates.length > 0 && selectedCount === templates.length;
+
+  const toggleSelectAll = () => {
+    if (allSelected) {
+      setSelectedIds({});
+    } else {
+      const next: Record<string, boolean> = {};
+      for (const t of templates) next[t.id] = true;
+      setSelectedIds(next);
+    }
+  };
+
   return (
     <>
       <section className="sei-card">
@@ -504,14 +623,57 @@ export function TibcoTemplatesSection() {
       </section>
 
       <section className="sei-card">
-        <div className="sei-card-header">
+        <div
+          className="sei-card-header"
+          style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}
+        >
           <h2 className="sei-card-title">Templates Cadastrados ({templates.length})</h2>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <label className="sei-btn sei-btn-secondary sei-btn-sm" style={{ cursor: 'pointer', margin: 0 }}>
+              <Upload size={14} />
+              {importingBatch ? 'Importando...' : 'Importar Backup'}
+              <input
+                type="file"
+                accept=".json,application/json"
+                style={{ display: 'none' }}
+                disabled={importingBatch}
+                onChange={handleImportBackup}
+              />
+            </label>
+            {selectedCount > 0 && (
+              <button
+                type="button"
+                className="sei-btn sei-btn-secondary sei-btn-sm"
+                onClick={() => handleExportBatch(true)}
+              >
+                <Download size={14} />
+                Exportar Selecionados ({selectedCount})
+              </button>
+            )}
+            <button
+              type="button"
+              className="sei-btn sei-btn-primary sei-btn-sm"
+              disabled={templates.length === 0}
+              onClick={() => handleExportBatch(false)}
+            >
+              <Download size={14} />
+              Exportar Todos
+            </button>
+          </div>
         </div>
 
         <div className="sei-table-wrap">
           <table className="sei-table">
             <thead>
               <tr>
+                <th style={{ width: 34, textAlign: 'center' }}>
+                  <input
+                    type="checkbox"
+                    checked={allSelected}
+                    onChange={toggleSelectAll}
+                    aria-label="Selecionar todos os templates"
+                  />
+                </th>
                 <th>Nome</th>
                 <th>Descrição</th>
                 <th>Tags Encontradas</th>
@@ -523,13 +685,13 @@ export function TibcoTemplatesSection() {
             <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan={6} style={{ textAlign: 'center', color: 'var(--muted)' }}>
+                  <td colSpan={7} style={{ textAlign: 'center', color: 'var(--muted)' }}>
                     Carregando templates...
                   </td>
                 </tr>
               ) : templates.length === 0 ? (
                 <tr>
-                  <td colSpan={6} style={{ textAlign: 'center', color: 'var(--muted)' }}>
+                  <td colSpan={7} style={{ textAlign: 'center', color: 'var(--muted)' }}>
                     Nenhum template TIBCO cadastrado ainda.
                   </td>
                 </tr>
@@ -538,6 +700,16 @@ export function TibcoTemplatesSection() {
                   const info = parseTibcoConfigJson(tpl.configJson);
                   return (
                     <tr key={tpl.id}>
+                      <td style={{ textAlign: 'center' }}>
+                        <input
+                          type="checkbox"
+                          checked={Boolean(selectedIds[tpl.id])}
+                          onChange={(e) =>
+                            setSelectedIds((prev) => ({ ...prev, [tpl.id]: e.target.checked }))
+                          }
+                          aria-label={`Selecionar ${tpl.name}`}
+                        />
+                      </td>
                       <td style={{ fontWeight: 600 }}>
                         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                           <FileJson size={14} />
@@ -582,6 +754,11 @@ export function TibcoTemplatesSection() {
                               label: 'Editar / Ver Tags',
                               icon: <Pencil size={14} />,
                               onClick: () => openEditModal(tpl),
+                            },
+                            {
+                              label: 'Exportar JSON',
+                              icon: <Download size={14} />,
+                              onClick: () => handleExportSingle(tpl),
                             },
                             {
                               label: 'Remover',

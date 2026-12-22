@@ -1386,3 +1386,8 @@ body,
   background: #ffedd5;
   color: #c2410c;
 }
+
+.flow-node-icon--subflow {
+  background: #e0e7ff;
+  color: #4338ca;
+}

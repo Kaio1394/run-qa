@@ -69,6 +69,9 @@ const TRANSLATIONS: Record<Language, Record<string, string>> = {
     'node.try_catch.title': 'Try / Catch',
     'node.try_catch.desc': 'Tratamento de erro (Try / Catch)',
     'node.try_catch.type': 'Tratamento de Erro',
+    'node.subflow.title': 'Chamar Fluxo',
+    'node.subflow.desc': 'Executar outro workflow salvo',
+    'node.subflow.type': 'Subfluxo',
 
     // Inspector headers
     'inspector.none': 'Nenhum nó selecionado',
@@ -140,6 +143,9 @@ const TRANSLATIONS: Record<Language, Record<string, string>> = {
     'node.try_catch.title': 'Try / Catch',
     'node.try_catch.desc': 'Error Handling (Try / Catch)',
     'node.try_catch.type': 'Error Handling',
+    'node.subflow.title': 'Call Workflow',
+    'node.subflow.desc': 'Run another saved workflow',
+    'node.subflow.type': 'Subflow',
 
     // Inspector headers
     'inspector.none': 'No node selected',
@@ -159,6 +165,7 @@ const DEFAULT_LABELS_BY_KIND: Record<string, string[]> = {
   if: ['IF (Condição)', 'IF (Condition)'],
   assert: ['Assert'],
   try_catch: ['Try / Catch'],
+  subflow: ['Chamar Fluxo', 'Call Workflow'],
 };
 
 interface I18nContextValue {
