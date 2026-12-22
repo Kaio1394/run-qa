@@ -619,12 +619,36 @@ def _load_tibrv_library(explicit_path):
     )
 
 
+def _format_fix_message(raw_val, fix_pipe_to_soh):
+    val = str(raw_val or "")
+    if fix_pipe_to_soh:
+        val = val.replace("|", "\x01")
+    if not val.startswith("8=FIX"):
+        return val
+    if not val.endswith("\x01"):
+        val = val + "\x01"
+    first_soh = val.find("\x01")
+    if first_soh > 0:
+        begin_field = val[:first_soh + 1]
+        rest = val[first_soh + 1:]
+        if not rest.startswith("9=") and "\x019=" not in rest:
+            chk_idx = rest.find("\x0110=")
+            body_part = rest[:chk_idx + 1] if chk_idx >= 0 else rest
+            body_len = len(body_part.encode("utf-8"))
+            val = begin_field + ("9=%d\x01" % body_len) + rest
+    if "\x0110=" not in val:
+        chk = sum(bytearray(val.encode("utf-8"))) % 256
+        val = val + ("10=%03d\x01" % chk)
+    return val
+
+
 def _send_via_tibrv_native(lib, service, network, daemon, prepared_messages, delay_ms):
     c_void_p = ctypes.c_void_p
     c_char_p = ctypes.c_char_p
     c_int = ctypes.c_int
     c_int32 = ctypes.c_int32
     c_int64 = ctypes.c_int64
+    c_uint16 = ctypes.c_uint16
     c_uint32 = ctypes.c_uint32
     c_double = ctypes.c_double
 
@@ -649,6 +673,19 @@ def _send_via_tibrv_native(lib, service, network, daemon, prepared_messages, del
     add_f64 = getattr(lib, "tibrvMsg_AddF64Ex", None) or lib.tibrvMsg_AddF64
     add_bool = getattr(lib, "tibrvMsg_AddBoolEx", None) or lib.tibrvMsg_AddBool
     add_opaque = getattr(lib, "tibrvMsg_AddOpaqueEx", None) or lib.tibrvMsg_AddOpaque
+
+    if add_str.__name__.endswith("Ex"):
+        add_str.argtypes = [c_void_p, c_char_p, c_char_p, c_uint16]
+    if add_i64.__name__.endswith("Ex"):
+        add_i64.argtypes = [c_void_p, c_char_p, c_int64, c_uint16]
+    if add_i32.__name__.endswith("Ex"):
+        add_i32.argtypes = [c_void_p, c_char_p, c_int32, c_uint16]
+    if add_f64.__name__.endswith("Ex"):
+        add_f64.argtypes = [c_void_p, c_char_p, c_double, c_uint16]
+    if add_bool.__name__.endswith("Ex"):
+        add_bool.argtypes = [c_void_p, c_char_p, c_int, c_uint16]
+    if add_opaque.__name__.endswith("Ex"):
+        add_opaque.argtypes = [c_void_p, c_char_p, c_char_p, c_uint32, c_uint16]
 
     def _status_text(code):
         try:
@@ -685,28 +722,34 @@ def _send_via_tibrv_native(lib, service, network, daemon, prepared_messages, del
                     raise RuntimeError("tibrvMsg_SetSendSubject falhou: %s" % _status_text(rc))
 
                 for tag_name, tag_info in item["tags"].items():
-                    fname = str(tag_name).encode("utf-8")
+                    tag_str = str(tag_name).strip()
+                    if tag_str.isdigit() and 0 < int(tag_str) <= 65535:
+                        fname = None
+                        fid = c_uint16(int(tag_str))
+                    else:
+                        fname = tag_str.encode("utf-8")
+                        fid = c_uint16(0)
                     ttype = str(tag_info.get("type") or "STRING").strip().upper()
                     tval = tag_info.get("value", "")
 
                     if ttype in ("LONG", "I64"):
                         num = int(str(tval).strip() or "0")
-                        rc = add_i64(msg, fname, c_int64(num), 0) if add_i64.__name__.endswith("Ex") else add_i64(msg, fname, c_int64(num))
+                        rc = add_i64(msg, fname, c_int64(num), fid) if add_i64.__name__.endswith("Ex") else add_i64(msg, fname, c_int64(num))
                     elif ttype in ("INT", "I32", "INTEGER"):
                         num = int(str(tval).strip() or "0")
-                        rc = add_i32(msg, fname, c_int32(num), 0) if add_i32.__name__.endswith("Ex") else add_i32(msg, fname, c_int32(num))
+                        rc = add_i32(msg, fname, c_int32(num), fid) if add_i32.__name__.endswith("Ex") else add_i32(msg, fname, c_int32(num))
                     elif ttype in ("DOUBLE", "F64", "FLOAT"):
                         num = float(str(tval).strip() or "0")
-                        rc = add_f64(msg, fname, c_double(num), 0) if add_f64.__name__.endswith("Ex") else add_f64(msg, fname, c_double(num))
+                        rc = add_f64(msg, fname, c_double(num), fid) if add_f64.__name__.endswith("Ex") else add_f64(msg, fname, c_double(num))
                     elif ttype in ("BOOL", "BOOLEAN"):
                         bval = 1 if str(tval).strip().lower() in ("true", "1", "y", "yes", "s") else 0
-                        rc = add_bool(msg, fname, c_int(bval), 0) if add_bool.__name__.endswith("Ex") else add_bool(msg, fname, c_int(bval))
+                        rc = add_bool(msg, fname, c_int(bval), fid) if add_bool.__name__.endswith("Ex") else add_bool(msg, fname, c_int(bval))
                     elif ttype in ("OPAQUE", "BYTES"):
                         raw_b = str(tval).encode("utf-8")
-                        rc = add_opaque(msg, fname, raw_b, c_uint32(len(raw_b)), 0) if add_opaque.__name__.endswith("Ex") else add_opaque(msg, fname, raw_b, c_uint32(len(raw_b)))
+                        rc = add_opaque(msg, fname, raw_b, c_uint32(len(raw_b)), fid) if add_opaque.__name__.endswith("Ex") else add_opaque(msg, fname, raw_b, c_uint32(len(raw_b)))
                     else:
                         raw_s = str(tval).encode("utf-8")
-                        rc = add_str(msg, fname, raw_s, 0) if add_str.__name__.endswith("Ex") else add_str(msg, fname, raw_s)
+                        rc = add_str(msg, fname, raw_s, fid) if add_str.__name__.endswith("Ex") else add_str(msg, fname, raw_s)
 
                     if rc != 0:
                         raise RuntimeError("Erro ao adicionar tag %s (%s): %s" % (tag_name, ttype, _status_text(rc)))
@@ -770,7 +813,7 @@ def execute_tibco_send(body):
         return 400, {"httpCode": 400, "message": "Template JSON não possui o bloco 'messages'.", "timestamp": now_iso()}
 
     base_date = str(body.get("baseDate") or "").strip() or datetime.datetime.now().strftime("%Y%m%d")
-    dt_fmt = str(body.get("datetimeFormat") or "").strip() or "%Y%m%d%H%M%S"
+    dt_fmt = str(body.get("datetimeFormat") or "").strip()
     fix_pipe_to_soh = True if body.get("fixPipeToSoh") is None else bool(body.get("fixPipeToSoh"))
     dry_run = bool(body.get("dryRun"))
     delay_ms = max(0, int(body.get("delayMs") or 0))
@@ -790,9 +833,10 @@ def execute_tibco_send(body):
                     continue
                 counter += 1
                 now_dt = datetime.datetime.now()
+                formatted_dt = now_dt.strftime(dt_fmt) if dt_fmt else now_dt.strftime("%Y%m%d%H%M%S%f")[:17]
                 ctx = {
                     "date": base_date,
-                    "datetime": now_dt.strftime(dt_fmt),
+                    "datetime": formatted_dt,
                     "milliseconds": str(int(time.time() * 1000)),
                     "counter": str(counter),
                     "seq_counters": seq_counters,
@@ -809,8 +853,8 @@ def execute_tibco_send(body):
                         continue
                     ttype = str(tag_spec.get("type") or "STRING").strip().upper()
                     tval = _resolve_tibco_placeholders(tag_spec.get("value", ""), ctx)
-                    if ttype == "FIX" and fix_pipe_to_soh:
-                        tval = tval.replace("|", "\x01")
+                    if ttype == "FIX":
+                        tval = _format_fix_message(tval, fix_pipe_to_soh)
                     resolved_tags[str(tag_id)] = {"type": ttype, "value": tval}
 
                 prepared.append({
