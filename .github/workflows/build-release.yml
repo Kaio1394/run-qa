@@ -42,13 +42,13 @@ jobs:
           APP_DB_URL: jdbc:h2:mem:ci_run_qa;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH;DB_CLOSE_DELAY=-1
         run: |
           chmod +x mvnw
-          ./mvnw -B clean package -Dgit.commit="${GITHUB_SHA::7}" || ./mvnw -B clean package -Dgit.commit="${GITHUB_SHA::7}"
+          ./mvnw -B -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false clean package -Dgit.commit="${GITHUB_SHA::7}" || (sleep 5 && ./mvnw -B -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false clean package -Dgit.commit="${GITHUB_SHA::7}")
 
       - name: Build & test Agent Java (run-qa-agent.jar)
         working-directory: api-agent
         run: |
           chmod +x mvnw
-          ./mvnw -B clean package -Dgit.commit="${GITHUB_SHA::7}" || ./mvnw -B clean package -Dgit.commit="${GITHUB_SHA::7}"
+          ./mvnw -B -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false clean package -Dgit.commit="${GITHUB_SHA::7}" || (sleep 5 && ./mvnw -B -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false clean package -Dgit.commit="${GITHUB_SHA::7}")
 
       - name: Test Backend Python (3.6+ stdlib)
         working-directory: backend-python
