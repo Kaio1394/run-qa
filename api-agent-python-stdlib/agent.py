@@ -823,7 +823,7 @@ def execute_tibco_send(body):
     for item in prepared[:50]:
         safe_tags = {}
         for k, v in item["tags"].items():
-            safe_tags[k] = {"type": v["type"], "value": str(v["value"]).replace("\x01", "|")}
+            safe_tags[k] = {"type": v["type"], "value": str(v["value"]).replace("\x01", "<SOH>")}
         preview.append({"line": item["line"], "subject": item["subject"], "tags": safe_tags})
 
     if dry_run:
