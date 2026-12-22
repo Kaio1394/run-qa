@@ -1000,7 +1000,7 @@ export function FlowSection() {
     kind: NodeKind,
     x: number,
     y: number,
-    connectFrom?: { sourceId: string; handle: EdgeSourceHandle }
+    connectFrom?: { sourceId: string; handle: EdgeSourceHandle; pos?: 'before' | 'after' }
   ) => {
     let effectiveConnectFrom = connectFrom;
     let resolvedTargetLoopId = '';
@@ -1242,15 +1242,42 @@ export function FlowSection() {
 
     setNodes((prev) => [...prev, newNode]);
     if (effectiveConnectFrom) {
-      setEdges((prev) => [
-        ...prev,
-        {
-          id: createId(),
-          source: effectiveConnectFrom!.sourceId,
-          target: id,
-          sourceHandle: effectiveConnectFrom!.handle,
-        },
-      ]);
+      const cf = effectiveConnectFrom;
+      setEdges((prev) => {
+        if (cf.pos === 'before') {
+          const redirected = prev.map((e) => (e.target === cf.sourceId ? { ...e, target: id } : e));
+          return [...redirected, { id: createId(), source: id, target: cf.sourceId, sourceHandle: 'default' }];
+        }
+
+        if (cf.pos === 'after') {
+          const handle = cf.handle ?? 'default';
+          const rewired = prev.map((e) =>
+            e.source === cf.sourceId && (e.sourceHandle ?? 'default') === handle
+              ? { ...e, source: id, sourceHandle: 'default' as EdgeSourceHandle }
+              : e
+          );
+          return [...rewired, { id: createId(), source: cf.sourceId, target: id, sourceHandle: handle }];
+        }
+
+        // Appending into a branch (e.g., + Passo em Sim / Loop / Step): follow existing chain to its tail
+        const firstBranchEdge = prev.find(
+          (e) => e.source === cf.sourceId && (e.sourceHandle ?? 'default') === cf.handle
+        );
+        if (!firstBranchEdge) {
+          return [...prev, { id: createId(), source: cf.sourceId, target: id, sourceHandle: cf.handle }];
+        }
+        let tailId = firstBranchEdge.target;
+        const visited = new Set<string>([cf.sourceId, tailId]);
+        while (true) {
+          const nextEdge = prev.find(
+            (e) => e.source === tailId && (e.sourceHandle ?? 'default') === 'default' && !visited.has(e.target)
+          );
+          if (!nextEdge) break;
+          tailId = nextEdge.target;
+          visited.add(tailId);
+        }
+        return [...prev, { id: createId(), source: tailId, target: id, sourceHandle: 'default' }];
+      });
     } else if (editorViewMode === 'list' && nodes.length > 0) {
       // In List mode, auto-connect to the currently selected non-branching node (or last non-branching leaf)
       const selected = nodes.find((n) => n.id === selectedNodeId);
@@ -3836,6 +3863,7 @@ export function FlowSection() {
                                   addNodeAt(kind, n.x + 260, n.y + 60, {
                                     sourceId: n.id,
                                     handle: 'default',
+                                    pos,
                                   });
                                 }
                               }}
