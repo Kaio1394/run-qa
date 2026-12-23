@@ -712,3 +712,91 @@ export function closeDbSession(sessionKey: string): Promise<{ closed: number }> 
     body: JSON.stringify({ sessionKey }),
   });
 }
+
+// Workflow Schedules (Server-side Orchestrator)
+export type ScheduleType = 'ONCE' | 'INTERVAL' | 'DAILY' | 'WEEKLY' | 'CRON';
+
+export interface WorkflowScheduleDto {
+  id: string;
+  name: string;
+  workflowId: string;
+  workflowName: string;
+  targetAgentId: string | null;
+  targetAgentName: string | null;
+  scheduleType: ScheduleType;
+  cronExpression: string | null;
+  intervalMinutes: number | null;
+  timeOfDay: string | null;
+  daysOfWeek: string | null;
+  runAt: string | null;
+  timezone: string;
+  inputOverridesJson: string | null;
+  active: boolean;
+  runningNow: boolean;
+  nextRunAt: string | null;
+  lastRunAt: string | null;
+  lastStatus: string | null;
+  lastExecutionId: string | null;
+  createdBy: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function getSchedules(): Promise<WorkflowScheduleDto[]> {
+  return request<WorkflowScheduleDto[]>('/api/v1/schedules', { method: 'GET' });
+}
+
+export function createSchedule(payload: {
+  name: string;
+  workflowId: string;
+  targetAgentId?: string | null;
+  scheduleType: ScheduleType;
+  cronExpression?: string;
+  intervalMinutes?: number | null;
+  timeOfDay?: string;
+  daysOfWeek?: string;
+  runAt?: string | null;
+  timezone?: string;
+  inputOverridesJson?: string;
+  active?: boolean;
+}): Promise<WorkflowScheduleDto> {
+  return request<WorkflowScheduleDto>('/api/v1/schedules', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateSchedule(payload: {
+  id: string;
+  name?: string;
+  workflowId?: string;
+  targetAgentId?: string | null;
+  clearTargetAgent?: boolean;
+  scheduleType?: ScheduleType;
+  cronExpression?: string;
+  intervalMinutes?: number | null;
+  timeOfDay?: string;
+  daysOfWeek?: string;
+  runAt?: string | null;
+  timezone?: string;
+  inputOverridesJson?: string;
+  active?: boolean;
+}): Promise<WorkflowScheduleDto> {
+  return request<WorkflowScheduleDto>('/api/v1/schedules', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteSchedule(id: string): Promise<void> {
+  return request<void>('/api/v1/schedules', {
+    method: 'DELETE',
+    body: JSON.stringify({ id }),
+  });
+}
+
+export function runScheduleNow(id: string): Promise<WorkflowScheduleDto> {
+  return request<WorkflowScheduleDto>(`/api/v1/schedules/${id}/run-now`, {
+    method: 'POST',
+  });
+}

@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
-import { Database, Globe, History, Home, Radio, Server, Settings, LogOut, ShieldCheck, Workflow } from 'lucide-react';
+import { CalendarClock, Database, Globe, History, Home, Radio, Server, Settings, LogOut, ShieldCheck, Workflow } from 'lucide-react';
 import { ApiVersionDto, getApiVersion, UserDto } from '../api/client';
 import { useI18n } from '../i18n/I18nContext';
 import { HomeSection } from '../components/HomeSection';
 import { AgentApisSection } from '../components/AgentApisSection';
 import { FlowSection } from '../components/FlowSection';
+import { SchedulesSection } from '../components/SchedulesSection';
 import { ExecutionsSection } from '../components/ExecutionsSection';
 import { SettingsSection } from '../components/SettingsSection';
 import { TibcoTemplatesSection } from '../components/TibcoTemplatesSection';
@@ -16,6 +17,7 @@ export type ActiveTab =
   | 'db-connections'
   | 'tibco-templates'
   | 'flow'
+  | 'schedules'
   | 'executions'
   | 'settings';
 
@@ -158,6 +160,14 @@ export function DashboardPage({ user, onLogout }: DashboardPageProps) {
             </button>
             <button
               type="button"
+              className={`sei-nav-item ${activeTab === 'schedules' ? 'active' : ''}`}
+              onClick={() => setActiveTab('schedules')}
+            >
+              <CalendarClock size={16} />
+              {t('nav.schedules')}
+            </button>
+            <button
+              type="button"
               className={`sei-nav-item ${activeTab === 'executions' ? 'active' : ''}`}
               onClick={() => setActiveTab('executions')}
             >
@@ -188,6 +198,7 @@ export function DashboardPage({ user, onLogout }: DashboardPageProps) {
           {activeTab === 'db-connections' && <DbConnectionsSection />}
           {activeTab === 'tibco-templates' && <TibcoTemplatesSection />}
           {activeTab === 'flow' && <FlowSection />}
+          {activeTab === 'schedules' && <SchedulesSection onOpenExecutions={() => setActiveTab('executions')} />}
           {activeTab === 'executions' && <ExecutionsSection />}
           {activeTab === 'settings' && <SettingsSection user={user} />}
         </main>
