@@ -1,6 +1,17 @@
 # Run-QA — Plataforma Institucional de Automação de Testes e Fluxos
 
-O **Run-QA** é uma plataforma web para criação, execução e auditoria de fluxos visuais de automação de QA (no estilo *n8n*), projetada para rodar **100% offline** em ambientes corporativos (incluindo **Red Hat Enterprise Linux 8/9** sem acesso à internet) e também em desenvolvimento local no Windows.
+O **Run-QA** é uma plataforma web para criação, execução, agendamento e auditoria de fluxos visuais de automação de QA (no estilo **Automation Anywhere A360** com visões `Flow` e `List`), projetada para rodar **100% offline** em ambientes corporativos (incluindo **Red Hat Enterprise Linux 8/9** sem acesso à internet) e também em desenvolvimento local no Windows.
+
+---
+
+## Documentação Estruturada (para IAs e Desenvolvedores)
+
+| Documento | Para que serve |
+|---|---|
+| [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) | Arquitetura completa, mapa de pastas, tabelas Flyway `V1`..`V7`, motores de execução (navegador vs orquestrador server-side) e invariantes técnicos |
+| [`docs/API_REFERENCE.md`](./docs/API_REFERENCE.md) | Contrato REST completo do Backend (`run-qa-api`) e dos Agentes remotos (scripts, arquivos, TIBCO RV, SQL, agendamentos) |
+| [`docs/AI_WORKFLOW_SCHEMA.md`](./docs/AI_WORKFLOW_SCHEMA.md) | Schema `.runqa.json` completo de todos os 14 nós, variáveis, arestas, exemplo pronto e prompt para qualquer IA gerar cenários importáveis |
+| [`docs/DEPLOYMENT_AND_OPS.md`](./docs/DEPLOYMENT_AND_OPS.md) | CI/CD, pacotes `.zip` offline na Release `latest`, comandos de atualização no Linux e troubleshooting |
 
 ---
 
