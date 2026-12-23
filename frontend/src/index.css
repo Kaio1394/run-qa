@@ -1757,6 +1757,14 @@ body,
   border-color: #0284c7;
 }
 
+.aa-flow-card.drag-over-before {
+  box-shadow: 0 -4px 0 0 #0284c7;
+}
+
+.aa-flow-card.drag-over-after {
+  box-shadow: 0 4px 0 0 #0284c7;
+}
+
 .aa-flow-branch-col--loop {
   border-color: #38bdf8;
   background: rgba(240, 249, 255, 0.65);

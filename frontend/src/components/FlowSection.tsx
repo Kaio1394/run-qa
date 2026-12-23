@@ -4363,8 +4363,87 @@ export function FlowSection() {
                             ? 'aa-flow-branch-col--loop'
                             : 'aa-flow-branch-col--step';
 
+                    const insideLoop =
+                      getEnclosingLoopsForTarget(parentNode.id, handle, nodes, edges).length > 0;
+
                     return (
-                      <div key={`${parentNode.id}:${handle}`} className={`aa-flow-branch-col ${colCls}`}>
+                      <div
+                        key={`${parentNode.id}:${handle}`}
+                        className={`aa-flow-branch-col ${colCls}`}
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setListDropTarget(null);
+                          if (draggingListNodeId && draggingListNodeId !== parentNode.id) {
+                            const draggedNode = nodeMap.get(draggingListNodeId);
+                            if (draggedNode?.kind === 'break' && !insideLoop) {
+                              setEditorError('O nó Break não pode ser movido para fora de um bloco Loop.');
+                              setDraggingListNodeId(null);
+                              return;
+                            }
+                            if (starts.length > 0) {
+                              // Find tail of branch chain
+                              let tail = starts[starts.length - 1];
+                              const seenTail = new Set<string>([tail.id]);
+                              while (true) {
+                                const nxt = edges.find(
+                                  (ed) =>
+                                    ed.source === tail.id &&
+                                    (ed.sourceHandle ?? 'default') === 'default' &&
+                                    !seenTail.has(ed.target)
+                                );
+                                if (!nxt) break;
+                                const nxtNode = nodeMap.get(nxt.target);
+                                if (!nxtNode) break;
+                                tail = nxtNode;
+                                seenTail.add(tail.id);
+                              }
+                              moveListNodeTo(draggingListNodeId, tail.id, 'after');
+                            } else {
+                              const dId = draggingListNodeId;
+                              setEdges((prev) => {
+                                const oldIn = prev.filter((ed) => ed.target === dId);
+                                const oldOut = prev.filter(
+                                  (ed) => ed.source === dId && (ed.sourceHandle ?? 'default') === 'default'
+                                );
+                                const next = prev.filter(
+                                  (ed) =>
+                                    ed.target !== dId &&
+                                    !(ed.source === dId && (ed.sourceHandle ?? 'default') === 'default')
+                                );
+                                if (oldIn.length === 1 && oldOut.length === 1 && oldIn[0].source !== oldOut[0].target) {
+                                  next.push({
+                                    id: createId(),
+                                    source: oldIn[0].source,
+                                    target: oldOut[0].target,
+                                    sourceHandle: oldIn[0].sourceHandle ?? 'default',
+                                  });
+                                }
+                                next.push({
+                                  id: createId(),
+                                  source: parentNode.id,
+                                  target: dId,
+                                  sourceHandle: handle,
+                                });
+                                return next;
+                              });
+                            }
+                            setDraggingListNodeId(null);
+                            return;
+                          }
+                          const kind = (e.dataTransfer.getData(DND_MIME) || e.dataTransfer.getData('text/plain')) as NodeKind;
+                          if (kind && !kind.startsWith('node:')) {
+                            addNodeAt(kind, parentNode.x + 280, parentNode.y + 80, {
+                              sourceId: parentNode.id,
+                              handle,
+                            });
+                          }
+                        }}
+                      >
                         <div
                           style={{
                             fontSize: 11,
@@ -4401,14 +4480,60 @@ export function FlowSection() {
                       const state = nodeStates[n.id] ?? 'idle';
                       const isBranching = n.kind === 'if' || n.kind === 'try_catch';
 
+                      const isDropBefore = listDropTarget?.nodeId === n.id && listDropTarget.pos === 'before';
+                      const isDropAfter = listDropTarget?.nodeId === n.id && listDropTarget.pos === 'after';
+
                       els.push(
                         <div key={n.id} style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
                           <div
+                            draggable={!running}
                             className={`aa-flow-card ${n.kind === 'step' ? 'aa-flow-card--step' : ''} ${
                               n.kind === 'loop' ? 'aa-flow-card--loop' : ''
                             } ${
                               selectedNodeId === n.id ? 'selected' : ''
-                            } ${state !== 'idle' ? state : ''} ${n.disabled ? 'commented' : ''}`}
+                            } ${state !== 'idle' ? state : ''} ${n.disabled ? 'commented' : ''} ${
+                              isDropBefore ? 'drag-over-before' : isDropAfter ? 'drag-over-after' : ''
+                            }`}
+                            onDragStart={(e) => {
+                              e.stopPropagation();
+                              setDraggingListNodeId(n.id);
+                              e.dataTransfer.effectAllowed = 'move';
+                              e.dataTransfer.setData('text/plain', `node:${n.id}`);
+                            }}
+                            onDragEnd={() => {
+                              setDraggingListNodeId(null);
+                              setListDropTarget(null);
+                            }}
+                            onDragOver={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              const pos: 'before' | 'after' =
+                                e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                              setListDropTarget({ nodeId: n.id, pos });
+                            }}
+                            onDragLeave={() => {
+                              if (listDropTarget?.nodeId === n.id) setListDropTarget(null);
+                            }}
+                            onDrop={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              const pos = listDropTarget?.nodeId === n.id ? listDropTarget.pos : 'after';
+                              setListDropTarget(null);
+                              if (draggingListNodeId && draggingListNodeId !== n.id) {
+                                moveListNodeTo(draggingListNodeId, n.id, pos);
+                                setDraggingListNodeId(null);
+                                return;
+                              }
+                              const kind = (e.dataTransfer.getData(DND_MIME) || '') as NodeKind;
+                              if (kind) {
+                                addNodeAt(kind, n.x + 260, n.y + 60, {
+                                  sourceId: n.id,
+                                  handle: 'default',
+                                  pos,
+                                });
+                              }
+                            }}
                             onClick={(e) => {
                               e.stopPropagation();
                               setSelectedNodeId(n.id);
