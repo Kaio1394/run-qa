@@ -8,8 +8,10 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  ClipboardPaste,
   Clock,
   Code2,
+  Copy,
   Database,
   Download,
   Edit2,
@@ -287,6 +289,7 @@ interface StoredFlowGraph {
 }
 
 const DND_MIME = 'application/x-runqa-node-kind';
+const NODE_CLIPBOARD_KEY = 'run_qa_node_clipboard_v1';
 
 function createId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -1487,6 +1490,256 @@ export function FlowSection() {
     setEdges((prev) => prev.filter((e) => e.source !== id && e.target !== id));
     if (selectedNodeId === id) setSelectedNodeId(null);
   };
+
+  const hasClipboardNode = (): boolean => {
+    try {
+      const raw = localStorage.getItem(NODE_CLIPBOARD_KEY);
+      if (!raw) return false;
+      const parsed = JSON.parse(raw);
+      return parsed?.format === 'run-qa-node-clipboard' && Array.isArray(parsed?.nodes) && parsed.nodes.length > 0;
+    } catch {
+      return false;
+    }
+  };
+
+  const copyNodeToClipboard = (nodeId: string) => {
+    const rootNode = nodes.find((n) => n.id === nodeId);
+    if (!rootNode) return;
+
+    const collectedIds = new Set<string>([rootNode.id]);
+    const collectSubtree = (startIds: string[], excludeIds?: Set<string>) => {
+      const q = [...startIds];
+      while (q.length > 0) {
+        const cur = q.shift()!;
+        if (collectedIds.has(cur) || (excludeIds && excludeIds.has(cur))) continue;
+        collectedIds.add(cur);
+        for (const e of edges) {
+          if (e.source === cur && !collectedIds.has(e.target) && !(excludeIds && excludeIds.has(e.target))) {
+            q.push(e.target);
+          }
+        }
+      }
+    };
+
+    if (rootNode.kind === 'if' || rootNode.kind === 'try_catch') {
+      const branchStarts = edges
+        .filter((e) => e.source === rootNode.id && (e.sourceHandle === 'true' || e.sourceHandle === 'false'))
+        .map((e) => e.target);
+      collectSubtree(branchStarts);
+    } else if (rootNode.kind === 'loop') {
+      const afterStarts = edges
+        .filter((e) => e.source === rootNode.id && (e.sourceHandle ?? 'default') === 'default')
+        .map((e) => e.target);
+      const afterSet = new Set<string>();
+      const aq = [...afterStarts];
+      while (aq.length > 0) {
+        const c = aq.shift()!;
+        if (afterSet.has(c)) continue;
+        afterSet.add(c);
+        for (const e of edges) {
+          if (e.source === c && !afterSet.has(e.target)) aq.push(e.target);
+        }
+      }
+      const bodyStarts = edges
+        .filter((e) => e.source === rootNode.id && (e.sourceHandle ?? 'default') === 'loop_body')
+        .map((e) => e.target);
+      collectSubtree(bodyStarts, afterSet);
+    } else if (rootNode.kind === 'step') {
+      const stepStarts = edges
+        .filter((e) => e.source === rootNode.id && (e.sourceHandle ?? 'default') === 'default')
+        .map((e) => e.target);
+      collectSubtree(stepStarts);
+    }
+
+    const subNodes = nodes.filter((n) => collectedIds.has(n.id));
+    const subEdges = edges.filter((e) => collectedIds.has(e.source) && collectedIds.has(e.target));
+    const payload = {
+      format: 'run-qa-node-clipboard',
+      version: 1,
+      rootId: rootNode.id,
+      nodes: subNodes,
+      edges: subEdges,
+    };
+
+    try {
+      const serialized = JSON.stringify(payload);
+      localStorage.setItem(NODE_CLIPBOARD_KEY, serialized);
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        navigator.clipboard.writeText(serialized).catch(() => {});
+      }
+      setEditorError(null);
+      setSaveSuccess(
+        subNodes.length > 1
+          ? `Bloco "${rootNode.label}" (${subNodes.length} nós) copiado! Use Ctrl+V neste ou em outro fluxo.`
+          : `Nó "${rootNode.label}" copiado! Use Ctrl+V neste ou em outro fluxo.`
+      );
+    } catch {
+      setEditorError('Não foi possível copiar o nó para a área de transferência.');
+    }
+  };
+
+  const pasteNodeFromClipboard = (afterNodeId?: string) => {
+    if (running) return;
+    let parsed: {
+      format?: string;
+      rootId?: string;
+      nodes?: FlowNodeData[];
+      edges?: FlowEdge[];
+    } | null = null;
+    try {
+      const raw = localStorage.getItem(NODE_CLIPBOARD_KEY);
+      if (raw) parsed = JSON.parse(raw);
+    } catch {
+      parsed = null;
+    }
+    if (!parsed || parsed.format !== 'run-qa-node-clipboard' || !Array.isArray(parsed.nodes) || parsed.nodes.length === 0) {
+      return;
+    }
+
+    const origNodes = parsed.nodes;
+    const origEdges = Array.isArray(parsed.edges) ? parsed.edges : [];
+    const origRoot = origNodes.find((n) => n.id === parsed!.rootId) ?? origNodes[0];
+
+    const anchorId = afterNodeId ?? selectedNodeId ?? null;
+    const anchorNode = anchorId ? nodes.find((n) => n.id === anchorId) ?? null : null;
+
+    let attachSourceId: string | null = null;
+    let attachHandle: EdgeSourceHandle = 'default';
+    let breakTargetLoopId = '';
+
+    if (origRoot.kind === 'break') {
+      if (anchorNode && anchorNode.kind === 'loop') {
+        attachSourceId = anchorNode.id;
+        attachHandle = 'loop_body';
+        breakTargetLoopId = anchorNode.id;
+      } else if (anchorNode) {
+        const enclosing = getEnclosingLoops(anchorNode.id, nodes, edges);
+        if (enclosing.length === 0) {
+          setEditorError('O nó Break só pode ser colado dentro de um bloco Loop. Selecione um Loop ou um passo dentro de um Loop.');
+          return;
+        }
+        attachSourceId = anchorNode.id;
+        attachHandle = 'default';
+        breakTargetLoopId = enclosing[0].id;
+      } else {
+        setEditorError('O nó Break só pode ser colado dentro de um bloco Loop. Selecione um Loop ou um passo dentro de um Loop.');
+        return;
+      }
+    } else if (anchorNode) {
+      attachSourceId = anchorNode.id;
+      attachHandle = anchorNode.kind === 'loop' ? 'default' : 'default';
+    } else if (nodes.length > 0) {
+      const hasOutgoing = (nid: string) => edges.some((e) => e.source === nid);
+      const fallbackLeaf = [...nodes]
+        .reverse()
+        .find((n) => n.kind !== 'if' && n.kind !== 'try_catch' && !hasOutgoing(n.id));
+      if (fallbackLeaf) {
+        attachSourceId = fallbackLeaf.id;
+        attachHandle = 'default';
+      }
+    }
+
+    const idMap = new Map<string, string>();
+    for (const n of origNodes) {
+      idMap.set(n.id, createId());
+    }
+
+    const clonedNodes: FlowNodeData[] = origNodes.map((n) => {
+      const newId = idMap.get(n.id)!;
+      const cloned = JSON.parse(JSON.stringify(n)) as FlowNodeData;
+      cloned.id = newId;
+      cloned.x = (cloned.x || 120) + 40;
+      cloned.y = (cloned.y || 140) + 40;
+      if (cloned.kind === 'if' && Array.isArray(cloned.conditions)) {
+        cloned.conditions = cloned.conditions.map((c) => ({ ...c, id: createId() }));
+      }
+      if (cloned.kind === 'assert' && Array.isArray(cloned.conditions)) {
+        cloned.conditions = cloned.conditions.map((c) => ({ ...c, id: createId() }));
+      }
+      if (cloned.kind === 'break') {
+        if (cloned.targetLoopId && idMap.has(cloned.targetLoopId)) {
+          cloned.targetLoopId = idMap.get(cloned.targetLoopId)!;
+        } else if (breakTargetLoopId) {
+          cloned.targetLoopId = breakTargetLoopId;
+        }
+      }
+      return cloned;
+    });
+
+    const clonedEdges: FlowEdge[] = origEdges
+      .filter((e) => idMap.has(e.source) && idMap.has(e.target))
+      .map((e) => ({
+        id: createId(),
+        source: idMap.get(e.source)!,
+        target: idMap.get(e.target)!,
+        sourceHandle: e.sourceHandle ?? 'default',
+      }));
+
+    const newRootId = idMap.get(origRoot.id)!;
+
+    setNodes((prev) => [...prev, ...clonedNodes]);
+    setEdges((prev) => {
+      let next = [...prev];
+      if (attachSourceId) {
+        const canRewireDefault =
+          attachHandle === 'default' &&
+          anchorNode &&
+          anchorNode.kind !== 'if' &&
+          anchorNode.kind !== 'try_catch' &&
+          anchorNode.kind !== 'step';
+        if (canRewireDefault) {
+          next = next.map((e) =>
+            e.source === attachSourceId && (e.sourceHandle ?? 'default') === 'default'
+              ? { ...e, source: newRootId, sourceHandle: 'default' as EdgeSourceHandle }
+              : e
+          );
+        }
+        next.push({
+          id: createId(),
+          source: attachSourceId,
+          target: newRootId,
+          sourceHandle: attachHandle,
+        });
+      }
+      return [...next, ...clonedEdges];
+    });
+
+    setSelectedNodeId(newRootId);
+    setInspectorTab('node');
+    setEditorError(null);
+    setSaveSuccess(
+      clonedNodes.length > 1
+        ? `Bloco "${origRoot.label}" (${clonedNodes.length} nós) colado com sucesso.`
+        : `Nó "${origRoot.label}" colado com sucesso.`
+    );
+  };
+
+  useEffect(() => {
+    if (!editorOpen || sqlEditorNodeId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (!(e.ctrlKey || e.metaKey)) return;
+      const key = e.key.toLowerCase();
+      if (key === 'c' && selectedNodeId) {
+        e.preventDefault();
+        copyNodeToClipboard(selectedNodeId);
+      } else if (key === 'v' && !running && hasClipboardNode()) {
+        e.preventDefault();
+        pasteNodeFromClipboard(selectedNodeId ?? undefined);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
 
   const updateNode = (
     id: string,
@@ -6875,6 +7128,58 @@ export function FlowSection() {
                 onClick={(e) => e.stopPropagation()}
                 onContextMenu={(e) => e.preventDefault()}
               >
+                <button
+                  type="button"
+                  style={{
+                    width: '100%',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    padding: '8px 10px',
+                    border: 'none',
+                    background: 'transparent',
+                    borderRadius: 6,
+                    fontSize: 13,
+                    color: '#0f172a',
+                    cursor: 'pointer',
+                    textAlign: 'left',
+                  }}
+                  onClick={() => {
+                    copyNodeToClipboard(targetNode.id);
+                    setContextMenu(null);
+                  }}
+                >
+                  <Copy size={15} color="#0369a1" />
+                  {t('flow.context.copy')}
+                </button>
+                {hasClipboardNode() && (
+                  <button
+                    type="button"
+                    disabled={running}
+                    style={{
+                      width: '100%',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      padding: '8px 10px',
+                      border: 'none',
+                      background: 'transparent',
+                      borderRadius: 6,
+                      fontSize: 13,
+                      color: '#0f172a',
+                      cursor: running ? 'not-allowed' : 'pointer',
+                      textAlign: 'left',
+                    }}
+                    onClick={() => {
+                      pasteNodeFromClipboard(targetNode.id);
+                      setContextMenu(null);
+                    }}
+                  >
+                    <ClipboardPaste size={15} color="#15803d" />
+                    {t('flow.context.paste')}
+                  </button>
+                )}
+                <div style={{ height: 1, background: '#e2e8f0', margin: '4px 0' }} />
                 <button
                   type="button"
                   disabled={running}
