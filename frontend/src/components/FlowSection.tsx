@@ -44,6 +44,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { ActionMenu } from './ActionMenu';
+import { VariableInput, VariableTextarea } from './VariableField';
 import { useI18n } from '../i18n/I18nContext';
 import {
   AgentApiDto,
@@ -5438,12 +5439,11 @@ export function FlowSection() {
 
                           <div className="sei-field">
                             <label htmlFor="node-log-path">Caminho do Log (Linux ou Windows)</label>
-                            <input
+                            <VariableInput
                               id="node-log-path"
-                              className="sei-input"
-                              type="text"
+                              variables={variables}
                               value={selectedNode.logPath}
-                              onChange={(e) => updateNode(selectedNode.id, { logPath: e.target.value })}
+                              onChangeValue={(val) => updateNode(selectedNode.id, { logPath: val })}
                               placeholder="/tmp/app.log ou C:\temp\app.log"
                             />
                           </div>
@@ -5465,16 +5465,16 @@ export function FlowSection() {
 
                           <div className="sei-field">
                             <label htmlFor="node-log-message">Conteúdo a Escrever no Log</label>
-                            <textarea
+                            <VariableTextarea
                               id="node-log-message"
-                              className="sei-textarea"
+                              variables={variables}
                               style={{
                                 minHeight: 96,
                                 fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
                                 fontSize: 12,
                               }}
                               value={selectedNode.message ?? ''}
-                              onChange={(e) => updateNode(selectedNode.id, { message: e.target.value })}
+                              onChangeValue={(val) => updateNode(selectedNode.id, { message: val })}
                               placeholder="Ex.: Resultado: {{VAR_1}}&#10;Use {{NOME_VARIAVEL}} para inserir variáveis do fluxo"
                             />
                             {variables.filter((v) => v.name.trim()).length > 0 && (
@@ -5601,15 +5601,14 @@ export function FlowSection() {
                                               ({iv.valueType} • aceita {'{{VAR}}'})
                                             </span>
                                           </label>
-                                          <input
-                                            className="sei-input"
-                                            type="text"
+                                          <VariableInput
+                                            variables={variables}
                                             value={selectedNode.inputValues?.[vName] ?? ''}
-                                            onChange={(e) =>
+                                            onChangeValue={(val) =>
                                               updateNode(selectedNode.id, {
                                                 inputValues: {
                                                   ...(selectedNode.inputValues || {}),
-                                                  [vName]: e.target.value,
+                                                  [vName]: val,
                                                 },
                                               })
                                             }
@@ -5842,11 +5841,10 @@ export function FlowSection() {
                                       ? 'Caminho do Arquivo / Pasta (aceita {{VAR}})'
                                       : 'Valor Atual / Variável (aceita {{VAR}})'}
                                   </label>
-                                  <input
-                                    className="sei-input"
-                                    type="text"
+                                  <VariableInput
+                                    variables={variables}
                                     value={rule.leftValue}
-                                    onChange={(e) => updateRule({ leftValue: e.target.value })}
+                                    onChangeValue={(val) => updateRule({ leftValue: val })}
                                     placeholder="{{MINHA_VAR}}"
                                   />
                                 </div>
@@ -5854,11 +5852,10 @@ export function FlowSection() {
                                 {!isUnaryCondition(rule.conditionType) && (
                                   <div className="sei-field">
                                     <label>Valor Esperado (aceita {'{{VAR}}'})</label>
-                                    <input
-                                      className="sei-input"
-                                      type="text"
+                                    <VariableInput
+                                      variables={variables}
                                       value={rule.rightValue}
-                                      onChange={(e) => updateRule({ rightValue: e.target.value })}
+                                      onChangeValue={(val) => updateRule({ rightValue: val })}
                                       placeholder="Ex.: 200 ou {{ESPERADO}}"
                                     />
                                   </div>
@@ -5919,12 +5916,11 @@ export function FlowSection() {
 
                           <div className="sei-field">
                             <label htmlFor="node-assert-msg">Mensagem de falha personalizada (opcional, aceita {'{{VAR}}'})</label>
-                            <input
+                            <VariableInput
                               id="node-assert-msg"
-                              className="sei-input"
-                              type="text"
+                              variables={variables}
                               value={selectedNode.failureMessage || ''}
-                              onChange={(e) => updateNode(selectedNode.id, { failureMessage: e.target.value })}
+                              onChangeValue={(val) => updateNode(selectedNode.id, { failureMessage: val })}
                               placeholder="Ex.: Esperava status 200, mas retornou {{HTTP_STATUS}}"
                             />
                           </div>
@@ -6001,13 +5997,13 @@ export function FlowSection() {
                                 Abrir Editor SQL
                               </button>
                             </div>
-                            <textarea
+                            <VariableTextarea
                               id="node-db-query"
-                              className="sei-textarea"
+                              variables={variables}
                               rows={5}
                               style={{ fontFamily: 'monospace', fontSize: 12 }}
                               value={selectedNode.query}
-                              onChange={(e) => updateNode(selectedNode.id, { query: e.target.value })}
+                              onChangeValue={(val) => updateNode(selectedNode.id, { query: val })}
                               placeholder="Ex.: DELETE FROM tabela WHERE id IN ({{seq_ids}});"
                             />
                             <div style={{ fontSize: 11, color: '#64748b', marginTop: 4 }}>
@@ -6169,12 +6165,11 @@ export function FlowSection() {
                           {selectedNode.csvSource === 'path' ? (
                             <div className="sei-field">
                               <label htmlFor="node-tibco-csv-path">Caminho do CSV no servidor</label>
-                              <input
+                              <VariableInput
                                 id="node-tibco-csv-path"
-                                className="sei-input"
-                                type="text"
+                                variables={variables}
                                 value={selectedNode.csvPath}
-                                onChange={(e) => updateNode(selectedNode.id, { csvPath: e.target.value })}
+                                onChangeValue={(val) => updateNode(selectedNode.id, { csvPath: val })}
                                 placeholder="/apps/massa/bgiMediaPondVwap.csv"
                               />
                             </div>
@@ -6203,13 +6198,13 @@ export function FlowSection() {
                                   />
                                 </label>
                               </div>
-                              <textarea
+                              <VariableTextarea
                                 id="node-tibco-csv-content"
-                                className="sei-textarea"
+                                variables={variables}
                                 rows={5}
                                 style={{ fontFamily: 'monospace', fontSize: 11.5 }}
                                 value={selectedNode.csvContent}
-                                onChange={(e) => updateNode(selectedNode.id, { csvContent: e.target.value })}
+                                onChangeValue={(val) => updateNode(selectedNode.id, { csvContent: val })}
                                 placeholder={'subject;mensagem\nV2.GPS...;8=FIXT.1.1|...'}
                               />
                             </div>
@@ -6218,23 +6213,21 @@ export function FlowSection() {
                           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
                             <div className="sei-field">
                               <label htmlFor="node-tibco-daemon">Daemon (opcional)</label>
-                              <input
+                              <VariableInput
                                 id="node-tibco-daemon"
-                                className="sei-input"
-                                type="text"
+                                variables={variables}
                                 value={selectedNode.daemon || ''}
-                                onChange={(e) => updateNode(selectedNode.id, { daemon: e.target.value })}
+                                onChangeValue={(val) => updateNode(selectedNode.id, { daemon: val })}
                                 placeholder="tcp:10.x.x.x:7500"
                               />
                             </div>
                             <div className="sei-field">
                               <label htmlFor="node-tibco-service">Service (opcional)</label>
-                              <input
+                              <VariableInput
                                 id="node-tibco-service"
-                                className="sei-input"
-                                type="text"
+                                variables={variables}
                                 value={selectedNode.service || ''}
-                                onChange={(e) => updateNode(selectedNode.id, { service: e.target.value })}
+                                onChangeValue={(val) => updateNode(selectedNode.id, { service: val })}
                                 placeholder="7500"
                               />
                             </div>
@@ -6242,24 +6235,22 @@ export function FlowSection() {
 
                           <div className="sei-field">
                             <label htmlFor="node-tibco-network">Network (opcional)</label>
-                            <input
+                            <VariableInput
                               id="node-tibco-network"
-                              className="sei-input"
-                              type="text"
+                              variables={variables}
                               value={selectedNode.network || ''}
-                              onChange={(e) => updateNode(selectedNode.id, { network: e.target.value })}
+                              onChangeValue={(val) => updateNode(selectedNode.id, { network: val })}
                               placeholder="Ex.: em3;239.x.x.x (ou {{network_tibco}})"
                             />
                           </div>
 
                           <div className="sei-field">
                             <label htmlFor="node-tibco-lib">Caminho lib/pasta TIBCO no agente (opcional)</label>
-                            <input
+                            <VariableInput
                               id="node-tibco-lib"
-                              className="sei-input"
-                              type="text"
+                              variables={variables}
                               value={selectedNode.tibrvLibPath || ''}
-                              onChange={(e) => updateNode(selectedNode.id, { tibrvLibPath: e.target.value })}
+                              onChangeValue={(val) => updateNode(selectedNode.id, { tibrvLibPath: val })}
                               placeholder="Usa TIBRV_LIB_PATH do agente se vazio"
                             />
                           </div>
@@ -6267,12 +6258,11 @@ export function FlowSection() {
                           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
                             <div className="sei-field">
                               <label htmlFor="node-tibco-date">@DATE@ (opcional)</label>
-                              <input
+                              <VariableInput
                                 id="node-tibco-date"
-                                className="sei-input"
-                                type="text"
+                                variables={variables}
                                 value={selectedNode.baseDate || ''}
-                                onChange={(e) => updateNode(selectedNode.id, { baseDate: e.target.value })}
+                                onChangeValue={(val) => updateNode(selectedNode.id, { baseDate: val })}
                                 placeholder="YYYYMMDD (hoje)"
                               />
                             </div>
@@ -6371,29 +6361,28 @@ export function FlowSection() {
 
                           <div className="sei-field">
                             <label htmlFor="node-http-url">URL da API</label>
-                            <input
+                            <VariableInput
                               id="node-http-url"
-                              className="sei-input"
-                              type="text"
+                              variables={variables}
                               value={selectedNode.url}
-                              onChange={(e) => updateNode(selectedNode.id, { url: e.target.value })}
+                              onChangeValue={(val) => updateNode(selectedNode.id, { url: val })}
                               placeholder="https://api.exemplo.com/v1/recurso"
                             />
                           </div>
 
                           <div className="sei-field">
                             <label htmlFor="node-http-headers">Headers (JSON opcional)</label>
-                            <textarea
+                            <VariableTextarea
                               id="node-http-headers"
-                              className="sei-textarea"
+                              variables={variables}
                               style={{
                                 minHeight: 62,
                                 fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
                                 fontSize: 11.5,
                               }}
                               value={selectedNode.headersJson}
-                              onChange={(e) =>
-                                updateNode(selectedNode.id, { headersJson: e.target.value })
+                              onChangeValue={(val) =>
+                                updateNode(selectedNode.id, { headersJson: val })
                               }
                               placeholder='{"Authorization": "Bearer {{TOKEN}}"}'
                             />
@@ -6402,16 +6391,16 @@ export function FlowSection() {
                           {selectedNode.method !== 'GET' && (
                             <div className="sei-field">
                               <label htmlFor="node-http-body">Body (JSON / Texto)</label>
-                              <textarea
+                              <VariableTextarea
                                 id="node-http-body"
-                                className="sei-textarea"
+                                variables={variables}
                                 style={{
                                   minHeight: 80,
                                   fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
                                   fontSize: 11.5,
                                 }}
                                 value={selectedNode.body}
-                                onChange={(e) => updateNode(selectedNode.id, { body: e.target.value })}
+                                onChangeValue={(val) => updateNode(selectedNode.id, { body: val })}
                                 placeholder='{"chave": "{{VALOR}}"}'
                               />
                             </div>
@@ -6569,12 +6558,11 @@ export function FlowSection() {
 
                           <div className="sei-field">
                             <label htmlFor="node-file-path">Caminho (Linux ou Windows)</label>
-                            <input
+                            <VariableInput
                               id="node-file-path"
-                              className="sei-input"
-                              type="text"
+                              variables={variables}
                               value={selectedNode.path}
-                              onChange={(e) => updateNode(selectedNode.id, { path: e.target.value })}
+                              onChangeValue={(val) => updateNode(selectedNode.id, { path: val })}
                               placeholder="/tmp/arquivo.txt ou C:\temp\arquivo.txt"
                             />
                           </div>
@@ -6582,13 +6570,12 @@ export function FlowSection() {
                           {(selectedNode.action === 'COPY' || selectedNode.action === 'MOVE') && (
                             <div className="sei-field">
                               <label htmlFor="node-file-dest">Caminho de Destino</label>
-                              <input
+                              <VariableInput
                                 id="node-file-dest"
-                                className="sei-input"
-                                type="text"
+                                variables={variables}
                                 value={selectedNode.destinationPath ?? ''}
-                                onChange={(e) =>
-                                  updateNode(selectedNode.id, { destinationPath: e.target.value })
+                                onChangeValue={(val) =>
+                                  updateNode(selectedNode.id, { destinationPath: val })
                                 }
                                 placeholder="/tmp/destino.txt ou C:\temp\destino.txt"
                               />
@@ -6598,17 +6585,17 @@ export function FlowSection() {
                           {(selectedNode.action === 'WRITE' || selectedNode.action === 'APPEND') && (
                             <div className="sei-field">
                               <label htmlFor="node-file-content">Conteúdo</label>
-                              <textarea
+                              <VariableTextarea
                                 id="node-file-content"
-                                className="sei-textarea"
+                                variables={variables}
                                 style={{
                                   minHeight: 90,
                                   fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
                                   fontSize: 12,
                                 }}
                                 value={selectedNode.content ?? ''}
-                                onChange={(e) =>
-                                  updateNode(selectedNode.id, { content: e.target.value })
+                                onChangeValue={(val) =>
+                                  updateNode(selectedNode.id, { content: val })
                                 }
                                 placeholder="Conteúdo do arquivo (aceita {{VARIAVEL}})"
                               />
@@ -6840,12 +6827,12 @@ export function FlowSection() {
                                           ? 'Caminho do Arquivo / Pasta'
                                           : 'Valor A (ou {{VARIAVEL}})'}
                                       </label>
-                                      <input
-                                        className="sei-input"
+                                      <VariableInput
+                                        variables={variables}
                                         style={{ fontFamily: 'monospace', fontSize: 12 }}
                                         value={rule.leftValue}
-                                        onChange={(e) =>
-                                          updateRule(rule.id, { leftValue: e.target.value })
+                                        onChangeValue={(val) =>
+                                          updateRule(rule.id, { leftValue: val })
                                         }
                                         placeholder={
                                           isFileCondition(rule.conditionType)
@@ -6883,12 +6870,12 @@ export function FlowSection() {
                                     {!isUnaryCondition(rule.conditionType) && (
                                       <div className="sei-field">
                                         <label>Valor B (Comparação)</label>
-                                        <input
-                                          className="sei-input"
+                                        <VariableInput
+                                          variables={variables}
                                           style={{ fontFamily: 'monospace', fontSize: 12 }}
                                           value={rule.rightValue}
-                                          onChange={(e) =>
-                                            updateRule(rule.id, { rightValue: e.target.value })
+                                          onChangeValue={(val) =>
+                                            updateRule(rule.id, { rightValue: val })
                                           }
                                           placeholder="Ex.: 200 ou texto ou {{OUTRA_VAR}}"
                                         />
@@ -6955,16 +6942,16 @@ export function FlowSection() {
 
                           <div className="sei-field">
                             <label htmlFor="node-script-code">Script (Bash / PowerShell / CMD)</label>
-                            <textarea
+                            <VariableTextarea
                               id="node-script-code"
-                              className="sei-textarea"
+                              variables={variables}
                               style={{
                                 minHeight: 130,
                                 fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
                                 fontSize: 12.5,
                               }}
                               value={selectedNode.script}
-                              onChange={(e) => updateNode(selectedNode.id, { script: e.target.value })}
+                              onChangeValue={(val) => updateNode(selectedNode.id, { script: val })}
                               placeholder="Ex.: echo $MINHA_VAR && echo RUN_QA_OUTPUT_RESULT=ok"
                             />
                           </div>
@@ -6972,13 +6959,12 @@ export function FlowSection() {
                           <div className="sei-form-grid">
                             <div className="sei-field">
                               <label htmlFor="node-workdir">Diretório</label>
-                              <input
+                              <VariableInput
                                 id="node-workdir"
-                                className="sei-input"
-                                type="text"
+                                variables={variables}
                                 value={selectedNode.workingDirectory}
-                                onChange={(e) =>
-                                  updateNode(selectedNode.id, { workingDirectory: e.target.value })
+                                onChangeValue={(val) =>
+                                  updateNode(selectedNode.id, { workingDirectory: val })
                                 }
                                 placeholder="/tmp"
                               />
@@ -7256,25 +7242,17 @@ export function FlowSection() {
                     >
                       {lineNumbers}
                     </pre>
-                    <textarea
-                      ref={sqlTextareaRef}
+                    <VariableTextarea
+                      textareaRef={sqlTextareaRef}
+                      variables={variables}
+                      dark
+                      className=""
                       spellCheck={false}
                       value={dbNode.query}
-                      onChange={(e) => updateNode(dbNode.id, { query: e.target.value })}
-                      onScroll={(e) => {
+                      onChangeValue={(val) => updateNode(dbNode.id, { query: val })}
+                      onScrollSync={(ta) => {
                         if (sqlGutterRef.current) {
-                          sqlGutterRef.current.scrollTop = e.currentTarget.scrollTop;
-                        }
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Tab') {
-                          e.preventDefault();
-                          const ta = e.currentTarget;
-                          const start = ta.selectionStart;
-                          const end = ta.selectionEnd;
-                          const next = dbNode.query.slice(0, start) + '  ' + dbNode.query.slice(end);
-                          updateNode(dbNode.id, { query: next });
-                          requestAnimationFrame(() => ta.setSelectionRange(start + 2, start + 2));
+                          sqlGutterRef.current.scrollTop = ta.scrollTop;
                         }
                       }}
                       placeholder={'-- Cole aqui seus comandos SQL separados por ;\nDELETE FROM minha_tabela WHERE scrt_id IN ({{seq_ids}});\nSELECT COUNT(*) FROM minha_tabela;'}
