@@ -213,7 +213,7 @@ class TestStdlibBackend(unittest.TestCase):
             body={
                 "name": "UMDF Trade",
                 "description": "Template FIX UMDF",
-                "configJson": '{"tibcoConfig":{"daemon":"tcp:7500","network":"","service":"7500"},"messages":[{"tags":[{"20000":{"type":"FIX","value":"@MESSAGE@"}}]}]}',
+                "configJson": '{"messages":[{"tags":[{"20000":{"type":"FIX","value":"@MESSAGE@"}}]}]}',
             },
             token=admin_token,
         )

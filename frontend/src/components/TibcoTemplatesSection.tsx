@@ -17,20 +17,29 @@ interface ParsedTagRow {
   value: string;
 }
 
-interface ParsedTibcoConfig {
+interface ParsedTibcoTemplate {
   valid: boolean;
-  daemon: string;
-  network: string;
-  service: string;
   tags: ParsedTagRow[];
 }
 
 const TIBCO_TAG_TYPES = ['STRING', 'FIX', 'LONG', 'INT', 'DOUBLE', 'BOOL', 'OPAQUE'];
 
-function parseTibcoConfigJson(raw: string): ParsedTibcoConfig {
+function stripTibcoConfig(raw: string): string {
   try {
     const parsed = JSON.parse(raw);
-    const cfg = parsed?.tibcoConfig || {};
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && 'tibcoConfig' in parsed) {
+      const { tibcoConfig: _removed, ...rest } = parsed as Record<string, unknown>;
+      return JSON.stringify(rest, null, 2);
+    }
+    return raw;
+  } catch {
+    return raw;
+  }
+}
+
+function parseTibcoTemplateJson(raw: string): ParsedTibcoTemplate {
+  try {
+    const parsed = JSON.parse(raw);
     const tags: ParsedTagRow[] = [];
     if (Array.isArray(parsed?.messages)) {
       parsed.messages.forEach((m: { tags?: unknown[] }, msgIndex: number) => {
@@ -53,13 +62,10 @@ function parseTibcoConfigJson(raw: string): ParsedTibcoConfig {
     }
     return {
       valid: true,
-      daemon: String(cfg.daemon || ''),
-      network: String(cfg.network || ''),
-      service: String(cfg.service || ''),
       tags,
     };
   } catch {
-    return { valid: false, daemon: '', network: '', service: '', tags: [] };
+    return { valid: false, tags: [] };
   }
 }
 
@@ -139,7 +145,7 @@ interface TibcoTagsPreviewTableProps {
 
 function TibcoTagsPreviewTable({ configJson, onChangeJson }: TibcoTagsPreviewTableProps) {
   if (!configJson.trim()) return null;
-  const parsed = parseTibcoConfigJson(configJson);
+  const parsed = parseTibcoTemplateJson(configJson);
 
   if (!parsed.valid) {
     return (
@@ -173,16 +179,7 @@ function TibcoTagsPreviewTable({ configJson, onChangeJson }: TibcoTagsPreviewTab
           <Tag size={14} />
           Tags TIBCO carregadas ({parsed.tags.length})
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, color: '#475569' }}>
-          <span>
-            daemon: <code>{parsed.daemon || '—'}</code>
-          </span>
-          <span>
-            network: <code>{parsed.network || '—'}</code>
-          </span>
-          <span>
-            service: <code>{parsed.service || '—'}</code>
-          </span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <button
             type="button"
             className="sei-btn sei-btn-secondary sei-btn-sm"
@@ -313,7 +310,7 @@ export function TibcoTemplatesSection() {
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
-      const text = String(reader.result || '');
+      const text = stripTibcoConfig(String(reader.result || ''));
       if (target === 'create') {
         setConfigJson(text);
         setFileName(file.name);
@@ -334,7 +331,8 @@ export function TibcoTemplatesSection() {
     setError(null);
     setSuccess(null);
 
-    const parsed = parseTibcoConfigJson(configJson);
+    const normalizedJson = stripTibcoConfig(configJson).trim();
+    const parsed = parseTibcoTemplateJson(normalizedJson);
     if (!parsed.valid) {
       setError('O conteúdo do template não é um JSON válido.');
       return;
@@ -345,7 +343,7 @@ export function TibcoTemplatesSection() {
       await createTibcoTemplate({
         name: name.trim(),
         description: description.trim() || undefined,
-        configJson: configJson.trim(),
+        configJson: normalizedJson,
       });
       setName('');
       setDescription('');
@@ -374,7 +372,8 @@ export function TibcoTemplatesSection() {
     if (!editing) return;
     setEditError(null);
 
-    if (!parseTibcoConfigJson(editConfigJson).valid) {
+    const normalizedJson = stripTibcoConfig(editConfigJson).trim();
+    if (!parseTibcoTemplateJson(normalizedJson).valid) {
       setEditError('O JSON informado não é válido.');
       return;
     }
@@ -385,7 +384,7 @@ export function TibcoTemplatesSection() {
         id: editing.id,
         name: editName.trim(),
         description: editDescription.trim(),
-        configJson: editConfigJson.trim(),
+        configJson: normalizedJson,
       });
       setEditing(null);
       setSuccess('Template TIBCO atualizado com sucesso.');
@@ -471,19 +470,20 @@ export function TibcoTemplatesSection() {
       if (Array.isArray(parsed?.templates)) {
         for (const item of parsed.templates) {
           if (item?.name && item?.configJson) {
+            const rawCfg =
+              typeof item.configJson === 'string' ? item.configJson : JSON.stringify(item.configJson, null, 2);
             incoming.push({
               name: String(item.name).trim(),
               description: item.description ? String(item.description) : undefined,
-              configJson:
-                typeof item.configJson === 'string' ? item.configJson : JSON.stringify(item.configJson, null, 2),
+              configJson: stripTibcoConfig(rawCfg),
             });
           }
         }
-      } else if (parsed?.tibcoConfig || parsed?.messages) {
-        // Direct raw TIBCO config JSON file
+      } else if (parsed?.messages) {
+        // Direct raw TIBCO messages/tags JSON file
         incoming.push({
           name: file.name.replace(/\.json$/i, ''),
-          configJson: JSON.stringify(parsed, null, 2),
+          configJson: stripTibcoConfig(JSON.stringify(parsed, null, 2)),
         });
       }
 
@@ -534,9 +534,9 @@ export function TibcoTemplatesSection() {
           <Radio size={20} />
           Templates TIBCO Rendezvous
         </h1>
-        <p className="sei-section-subtitle">
-          Cadastre os arquivos JSON de configuração das tags TIBCO (ex.: UMDF, Indicadores). Ao carregar o JSON, todas as tags encontradas aparecem automaticamente para conferência e edição.
-        </p>
+            <p className="sei-section-subtitle">
+              Cadastre os arquivos JSON com o bloco <code>messages</code> e as tags TIBCO (ex.: UMDF, Indicadores). Ao carregar o JSON, todas as tags encontradas aparecem automaticamente para conferência e edição.
+            </p>
       </section>
 
       <section className="sei-card">
@@ -586,7 +586,7 @@ export function TibcoTemplatesSection() {
           <div className="sei-field" style={{ marginTop: 12 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
               <label htmlFor="tibco-tpl-json" style={{ margin: 0 }}>
-                Config JSON das Tags TIBCO {fileName ? `(${fileName})` : ''}
+                JSON de Mensagens e Tags TIBCO {fileName ? `(${fileName})` : ''}
               </label>
               <label className="sei-btn sei-btn-secondary sei-btn-sm" style={{ cursor: 'pointer', margin: 0 }}>
                 <Upload size={14} />
@@ -606,7 +606,7 @@ export function TibcoTemplatesSection() {
               style={{ fontFamily: 'monospace', fontSize: 12 }}
               value={configJson}
               onChange={(e) => setConfigJson(e.target.value)}
-              placeholder='{"tibcoConfig":{"daemon":"...","network":"...","service":"..."},"messages":[{"tags":[{"20000":{"type":"FIX","value":"@MESSAGE@"}}]}]}'
+              placeholder='{"messages":[{"tags":[{"20000":{"type":"FIX","value":"@MESSAGE@"}}]}]}'
               required
             />
 
@@ -697,7 +697,7 @@ export function TibcoTemplatesSection() {
                 </tr>
               ) : (
                 templates.map((tpl) => {
-                  const info = parseTibcoConfigJson(tpl.configJson);
+                  const info = parseTibcoTemplateJson(tpl.configJson);
                   return (
                     <tr key={tpl.id}>
                       <td style={{ textAlign: 'center' }}>
@@ -855,7 +855,7 @@ export function TibcoTemplatesSection() {
                 <div className="sei-field">
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
                     <label htmlFor="edit-tpl-json" style={{ margin: 0 }}>
-                      Config JSON {editFileName ? `(novo arquivo: ${editFileName})` : ''}
+                      JSON de Mensagens e Tags TIBCO {editFileName ? `(novo arquivo: ${editFileName})` : ''}
                     </label>
                     <label className="sei-btn sei-btn-secondary sei-btn-sm" style={{ cursor: 'pointer', margin: 0 }}>
                       <Upload size={14} />

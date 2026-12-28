@@ -1,4 +1,4 @@
-import { ChangeEvent, DragEvent, useEffect, useRef, useState } from 'react';
+import { ChangeEvent, DragEvent, FormEvent, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowDown,
@@ -770,6 +770,13 @@ export function FlowSection() {
   const [inspectorTab, setInspectorTab] = useState<'node' | 'variables'>('node');
   const [capturedOutputs, setCapturedOutputs] = useState<Record<string, string>>({});
   const [expandedVarIds, setExpandedVarIds] = useState<Record<string, boolean>>({});
+  const [collapsedVarScopes, setCollapsedVarScopes] = useState<Record<VariableScope, boolean>>({
+    input: false,
+    internal: false,
+    output: false,
+  });
+  const [runInputModalOpen, setRunInputModalOpen] = useState(false);
+  const [runInputValues, setRunInputValues] = useState<Record<string, string>>({});
   const [addingVariable, setAddingVariable] = useState(false);
   const [newVarName, setNewVarName] = useState('');
   const [newVarScope, setNewVarScope] = useState<VariableScope>('internal');
@@ -1764,15 +1771,16 @@ export function FlowSection() {
     );
   };
 
-  const openAddVariableForm = () => {
+  const openAddVariableForm = (defaultScope: VariableScope = 'internal') => {
     const nextNum = variables.length + 1;
     setNewVarName(`VAR_${nextNum}`);
-    setNewVarScope('internal');
+    setNewVarScope(defaultScope);
     setNewVarType('string');
     setNewVarDefault('');
     setNewVarDesc('');
     setAddingVariable(true);
     setInspectorTab('variables');
+    setCollapsedVarScopes((prev) => ({ ...prev, [defaultScope]: false }));
   };
 
   const confirmAddVariable = () => {
@@ -1888,13 +1896,13 @@ export function FlowSection() {
     }
   };
 
-  const handleRunFlow = async () => {
+  const validateFlowBeforeRun = (): boolean => {
     setEditorError(null);
     setSaveSuccess(null);
 
     if (nodes.length === 0) {
       setEditorError('Arraste nós para o workflow antes de executar.');
-      return;
+      return false;
     }
 
     const hasRunnableWork = nodes.some(
@@ -1916,7 +1924,7 @@ export function FlowSection() {
       setEditorError(
         'Adicione um nó executável ("Executar Script", "Chamar API", "Arquivo", "IF" ou "Log" com mensagem).'
       );
-      return;
+      return false;
     }
 
     for (const node of nodes) {
@@ -1924,12 +1932,12 @@ export function FlowSection() {
       if (node.kind === 'log' && !node.logPath.trim()) {
         setSelectedNodeId(node.id);
         setEditorError('Informe o caminho do arquivo de log no nó "Log".');
-        return;
+        return false;
       }
       if (node.kind === 'http' && !node.url.trim()) {
         setSelectedNodeId(node.id);
         setEditorError('Informe a URL da API no nó "Chamar API".');
-        return;
+        return false;
       }
       if (node.kind === 'if') {
         const rules = getIfConditions(node);
@@ -1937,7 +1945,7 @@ export function FlowSection() {
           if (isFileCondition(rule.conditionType) && !rule.leftValue.trim()) {
             setSelectedNodeId(node.id);
             setEditorError('Informe o caminho do arquivo/pasta na condição de arquivo do nó "IF".');
-            return;
+            return false;
           }
         }
       }
@@ -1946,7 +1954,7 @@ export function FlowSection() {
         if (!target) {
           setSelectedNodeId(node.id);
           setEditorError('Selecione um fluxo salvo no nó "Chamar Fluxo".');
-          return;
+          return false;
         }
       }
       if (node.kind === 'assert') {
@@ -1954,13 +1962,13 @@ export function FlowSection() {
         if (rules.length === 0) {
           setSelectedNodeId(node.id);
           setEditorError('Adicione pelo menos uma asserção no nó "Assert".');
-          return;
+          return false;
         }
         for (const rule of rules) {
           if (isFileCondition(rule.conditionType) && !rule.leftValue.trim()) {
             setSelectedNodeId(node.id);
             setEditorError('Informe o caminho do arquivo/pasta na validação de arquivo do nó "Assert".');
-            return;
+            return false;
           }
         }
       }
@@ -1969,12 +1977,12 @@ export function FlowSection() {
         if (!conn) {
           setSelectedNodeId(node.id);
           setEditorError('Selecione uma conexão ativa no nó "Banco de Dados (SQL)" (cadastre no menu Bancos de Dados).');
-          return;
+          return false;
         }
         if (!node.query.trim()) {
           setSelectedNodeId(node.id);
           setEditorError('Informe a query SQL no nó "Banco de Dados (SQL)".');
-          return;
+          return false;
         }
       }
       if (node.kind === 'tibco') {
@@ -1982,23 +1990,23 @@ export function FlowSection() {
         if (!agent) {
           setSelectedNodeId(node.id);
           setEditorError('Selecione uma API Agente ativa no nó "TIBCO Rendezvous".');
-          return;
+          return false;
         }
         const tpl = tibcoTemplates.find((t) => t.id === node.templateId);
         if (!tpl) {
           setSelectedNodeId(node.id);
           setEditorError('Selecione um Template TIBCO salvo no nó "TIBCO Rendezvous" (cadastre no menu Templates TIBCO).');
-          return;
+          return false;
         }
         if (node.csvSource === 'path' && !node.csvPath.trim()) {
           setSelectedNodeId(node.id);
           setEditorError('Informe o caminho do arquivo CSV de massa no nó "TIBCO Rendezvous".');
-          return;
+          return false;
         }
         if (node.csvSource === 'content' && !node.csvContent.trim()) {
           setSelectedNodeId(node.id);
           setEditorError('Informe ou carregue o conteúdo CSV de massa no nó "TIBCO Rendezvous".');
-          return;
+          return false;
         }
       }
       if (node.kind === 'file') {
@@ -2006,17 +2014,17 @@ export function FlowSection() {
         if (!agent) {
           setSelectedNodeId(node.id);
           setEditorError('Selecione uma API Agente ativa no nó "Arquivo".');
-          return;
+          return false;
         }
         if (!node.path.trim()) {
           setSelectedNodeId(node.id);
           setEditorError('Informe o caminho do arquivo/pasta no nó "Arquivo".');
-          return;
+          return false;
         }
         if ((node.action === 'COPY' || node.action === 'MOVE') && !node.destinationPath?.trim()) {
           setSelectedNodeId(node.id);
           setEditorError('Informe o caminho de destino para copiar/mover no nó "Arquivo".');
-          return;
+          return false;
         }
       }
       if (node.kind === 'script') {
@@ -2024,15 +2032,46 @@ export function FlowSection() {
         if (!agent) {
           setSelectedNodeId(node.id);
           setEditorError('Selecione uma API Agente ativa no nó "Executar Script".');
-          return;
+          return false;
         }
         if (!node.script.trim()) {
           setSelectedNodeId(node.id);
           setEditorError('Informe o script no nó "Executar Script".');
-          return;
+          return false;
         }
       }
     }
+
+    return true;
+  };
+
+  const handleRunFlow = async () => {
+    if (!validateFlowBeforeRun()) return;
+
+    const inputVars = variables.filter((v) => v.scope === 'input' && v.name.trim());
+    if (inputVars.length > 0) {
+      const defaults: Record<string, string> = {};
+      for (const v of inputVars) {
+        defaults[v.name.trim()] = v.defaultValue;
+      }
+      setRunInputValues(defaults);
+      setRunInputModalOpen(true);
+      return;
+    }
+
+    await executeFlowWithInputs({});
+  };
+
+  const handleConfirmRunInputs = async (e: FormEvent) => {
+    e.preventDefault();
+    const overrides = { ...runInputValues };
+    setRunInputModalOpen(false);
+    await executeFlowWithInputs(overrides);
+  };
+
+  const executeFlowWithInputs = async (rootInputOverrides: Record<string, string>) => {
+    setEditorError(null);
+    setSaveSuccess(null);
 
     cancelRequestedRef.current = false;
     activeRunRef.current = null;
@@ -3229,7 +3268,7 @@ export function FlowSection() {
     };
 
     try {
-      await executeGraph(nodes, edges, variables, {}, 0, true);
+      await executeGraph(nodes, edges, variables, rootInputOverrides, 0, true);
     } catch (err) {
       finalAuditStatus = 'FAILED';
       finalAuditError = err instanceof Error ? err.message : 'Erro ao executar fluxo.';
@@ -4654,7 +4693,7 @@ export function FlowSection() {
                     type="button"
                     className="sei-btn sei-btn-primary sei-btn-sm"
                     style={{ width: '100%' }}
-                    onClick={openAddVariableForm}
+                    onClick={() => openAddVariableForm('internal')}
                     disabled={running || addingVariable}
                   >
                     <Plus size={14} />
@@ -4848,241 +4887,315 @@ export function FlowSection() {
                       <strong>Output</strong>.
                     </div>
                   ) : (
-                    <div className="flow-var-group">
-                      {variables.map((v) => {
-                        const isOpen = Boolean(expandedVarIds[v.id]);
-                        const scopeClass =
-                          v.scope === 'internal'
-                            ? 'flow-var-badge--internal'
-                            : v.scope === 'input'
-                              ? 'flow-var-badge--input'
-                              : 'flow-var-badge--output';
-                        const scopeShort =
-                          v.scope === 'internal' ? 'INT' : v.scope === 'input' ? 'IN' : 'OUT';
+                    <div className="flow-var-sections">
+                      {(
+                        [
+                          {
+                            scope: 'input' as VariableScope,
+                            title: 'Input',
+                            badge: 'IN',
+                            emptyText: 'Nenhuma variável de Input.',
+                          },
+                          {
+                            scope: 'internal' as VariableScope,
+                            title: 'Internas',
+                            badge: 'INT',
+                            emptyText: 'Nenhuma variável Interna.',
+                          },
+                          {
+                            scope: 'output' as VariableScope,
+                            title: 'Output',
+                            badge: 'OUT',
+                            emptyText: 'Nenhuma variável de Output.',
+                          },
+                        ] as const
+                      ).map((group) => {
+                        const groupVars = variables.filter((v) => v.scope === group.scope);
+                        const isCollapsed = Boolean(collapsedVarScopes[group.scope]);
 
                         return (
-                          <div key={v.id} className="flow-var-card">
+                          <div
+                            key={group.scope}
+                            className={`flow-var-section flow-var-section--${group.scope}`}
+                          >
                             <div
-                              className="flow-var-card-header"
-                              onClick={() => toggleVariableExpanded(v.id)}
-                              title="Clique para expandir ou recolher"
+                              className={`flow-var-section-header ${!isCollapsed ? 'is-open' : ''}`}
+                              onClick={() =>
+                                setCollapsedVarScopes((prev) => ({
+                                  ...prev,
+                                  [group.scope]: !prev[group.scope],
+                                }))
+                              }
+                              title={`Expandir ou recolher variáveis de ${group.title}`}
                             >
-                              <div className="flow-var-card-title">
-                                {isOpen ? (
-                                  <ChevronDown size={14} color="#64748b" style={{ flexShrink: 0 }} />
+                              <div className="flow-var-section-title">
+                                {isCollapsed ? (
+                                  <ChevronRight size={14} style={{ flexShrink: 0 }} />
                                 ) : (
-                                  <ChevronRight size={14} color="#64748b" style={{ flexShrink: 0 }} />
+                                  <ChevronDown size={14} style={{ flexShrink: 0 }} />
                                 )}
-                                <span className="flow-var-name">{v.name || '(sem nome)'}</span>
+                                <span>{group.title}</span>
+                                <span className="flow-var-section-count">{groupVars.length}</span>
                               </div>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
-                                <span className={`flow-var-badge ${scopeClass}`}>{scopeShort}</span>
-                                <span style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--muted)' }}>
-                                  {v.valueType}
-                                </span>
-                                <button
-                                  type="button"
-                                  className="sei-btn sei-btn-danger sei-btn-sm"
-                                  style={{ padding: '2px 5px' }}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    removeVariable(v.id);
-                                  }}
-                                  disabled={running}
-                                  title="Remover variável"
-                                >
-                                  <X size={11} />
-                                </button>
-                              </div>
+                              <button
+                                type="button"
+                                className="flow-var-section-add"
+                                title={`Adicionar variável de ${group.title}`}
+                                disabled={running || addingVariable}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openAddVariableForm(group.scope);
+                                }}
+                              >
+                                <Plus size={12} />
+                              </button>
                             </div>
 
-                            {isOpen && (
-                              <div className="flow-var-card-body">
-                                <div className="sei-field">
-                                  <label>Nome</label>
-                                  <input
-                                    className="sei-input"
-                                    style={{ fontFamily: 'monospace', fontSize: 12 }}
-                                    value={v.name}
-                                    onChange={(e) =>
-                                      updateVariable(v.id, {
-                                        name: e.target.value.replace(/[^A-Za-z0-9_]/g, ''),
-                                      })
-                                    }
-                                    disabled={running}
-                                  />
-                                </div>
+                            {!isCollapsed && (
+                              <div className="flow-var-section-body">
+                                {groupVars.length === 0 ? (
+                                  <div className="flow-var-section-empty">{group.emptyText}</div>
+                                ) : (
+                                  groupVars.map((v) => {
+                                    const isOpen = Boolean(expandedVarIds[v.id]);
+                                    const scopeClass =
+                                      v.scope === 'internal'
+                                        ? 'flow-var-badge--internal'
+                                        : v.scope === 'input'
+                                          ? 'flow-var-badge--input'
+                                          : 'flow-var-badge--output';
+                                    const scopeShort =
+                                      v.scope === 'internal' ? 'INT' : v.scope === 'input' ? 'IN' : 'OUT';
 
-                                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-                                  <div className="sei-field">
-                                    <label>Escopo</label>
-                                    <select
-                                      className="sei-select"
-                                      style={{ fontSize: 12, padding: '6px 8px' }}
-                                      value={v.scope}
-                                      onChange={(e) =>
-                                        updateVariable(v.id, { scope: e.target.value as VariableScope })
-                                      }
-                                      disabled={running}
-                                    >
-                                      <option value="internal">Interna</option>
-                                      <option value="input">Input</option>
-                                      <option value="output">Output</option>
-                                    </select>
-                                  </div>
-                                  <div className="sei-field">
-                                    <label>Tipo</label>
-                                    <select
-                                      className="sei-select"
-                                      style={{ fontSize: 12, padding: '6px 8px' }}
-                                      value={v.valueType}
-                                      onChange={(e) =>
-                                        updateVariable(v.id, {
-                                          valueType: e.target.value as VariableValueType,
-                                        })
-                                      }
-                                      disabled={running}
-                                    >
-                                      <option value="string">string</option>
-                                      <option value="int">int</option>
-                                      <option value="list">list</option>
-                                      <option value="table">table (CSV / Tabela)</option>
-                                      <option value="dictionary">dictionary (Chave/Valor)</option>
-                                    </select>
-                                  </div>
-                                </div>
+                                    return (
+                                      <div key={v.id} className="flow-var-card">
+                                        <div
+                                          className="flow-var-card-header"
+                                          onClick={() => toggleVariableExpanded(v.id)}
+                                          title="Clique para expandir ou recolher"
+                                        >
+                                          <div className="flow-var-card-title">
+                                            {isOpen ? (
+                                              <ChevronDown size={14} color="#64748b" style={{ flexShrink: 0 }} />
+                                            ) : (
+                                              <ChevronRight size={14} color="#64748b" style={{ flexShrink: 0 }} />
+                                            )}
+                                            <span className="flow-var-name">{v.name || '(sem nome)'}</span>
+                                          </div>
+                                          <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                                            <span className={`flow-var-badge ${scopeClass}`}>{scopeShort}</span>
+                                            <span style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--muted)' }}>
+                                              {v.valueType}
+                                            </span>
+                                            <button
+                                              type="button"
+                                              className="sei-btn sei-btn-danger sei-btn-sm"
+                                              style={{ padding: '2px 5px' }}
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                removeVariable(v.id);
+                                              }}
+                                              disabled={running}
+                                              title="Remover variável"
+                                            >
+                                              <X size={11} />
+                                            </button>
+                                          </div>
+                                        </div>
 
-                                <div className="sei-field">
-                                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                                    <label style={{ margin: 0 }}>
-                                      {v.valueType === 'table'
-                                        ? 'Dados da Tabela (CSV / JSON)'
-                                        : v.valueType === 'dictionary'
-                                          ? 'Dicionário (JSON ou chave=valor)'
-                                          : 'Valor Padrão'}
-                                    </label>
-                                    {v.valueType === 'table' && !running && (
-                                      <label
-                                        className="sei-btn sei-btn-secondary sei-btn-sm"
-                                        style={{ cursor: 'pointer', margin: 0, padding: '2px 7px', fontSize: 11 }}
-                                      >
-                                        <Upload size={11} />
-                                        Importar .csv
-                                        <input
-                                          type="file"
-                                          accept=".csv,.txt,.json"
-                                          style={{ display: 'none' }}
-                                          onChange={(e) => {
-                                            const f = e.target.files?.[0];
-                                            if (!f) return;
-                                            const r = new FileReader();
-                                            r.onload = () =>
-                                              updateVariable(v.id, { defaultValue: String(r.result || '') });
-                                            r.readAsText(f, 'utf-8');
-                                            e.target.value = '';
-                                          }}
-                                        />
-                                      </label>
-                                    )}
-                                  </div>
-                                  {v.valueType === 'table' || v.valueType === 'dictionary' ? (
-                                    <>
-                                      <textarea
-                                        className="sei-textarea"
-                                        rows={5}
-                                        style={{ fontFamily: 'monospace', fontSize: 11 }}
-                                        value={v.defaultValue}
-                                        onChange={(e) =>
-                                          updateVariable(v.id, { defaultValue: e.target.value })
-                                        }
-                                        placeholder={
-                                          v.valueType === 'table'
-                                            ? 'Simbolo,Valor,Regra\nBGIA1,320.20,BGI.F.1.VL.R5.LI'
-                                            : '{"chave":"valor"}'
-                                        }
-                                        disabled={running}
-                                      />
-                                      {v.valueType === 'table' && (() => {
-                                        const tbl = parseTableData(v.defaultValue);
-                                        if (tbl.columns.length === 0) return null;
-                                        return (
-                                          <div className="flow-var-table-preview">
-                                            <table>
-                                              <thead>
-                                                <tr>
-                                                  {tbl.columns.map((c) => (
-                                                    <th key={c}>{c}</th>
-                                                  ))}
-                                                </tr>
-                                              </thead>
-                                              <tbody>
-                                                {tbl.rows.slice(0, 8).map((r, ri) => (
-                                                  <tr key={ri}>
-                                                    {tbl.columns.map((c) => (
-                                                      <td key={c}>{r[c]}</td>
-                                                    ))}
-                                                  </tr>
-                                                ))}
-                                              </tbody>
-                                            </table>
-                                            <div style={{ fontSize: 10, color: '#64748b', padding: '2px 6px' }}>
-                                              {tbl.rows.length} linha(s) • {tbl.columns.length} coluna(s) • Ex:{' '}
-                                              <code>{`{{${v.name}[0].${tbl.columns[0]}}}`}</code>
+                                        {isOpen && (
+                                          <div className="flow-var-card-body">
+                                            <div className="sei-field">
+                                              <label>Nome</label>
+                                              <input
+                                                className="sei-input"
+                                                style={{ fontFamily: 'monospace', fontSize: 12 }}
+                                                value={v.name}
+                                                onChange={(e) =>
+                                                  updateVariable(v.id, {
+                                                    name: e.target.value.replace(/[^A-Za-z0-9_]/g, ''),
+                                                  })
+                                                }
+                                                disabled={running}
+                                              />
                                             </div>
-                                          </div>
-                                        );
-                                      })()}
-                                      {v.valueType === 'dictionary' && (() => {
-                                        const dict = parseDictionaryData(v.defaultValue);
-                                        const keys = Object.keys(dict);
-                                        if (keys.length === 0) return null;
-                                        return (
-                                          <div style={{ fontSize: 10.5, color: '#475569', marginTop: 4 }}>
-                                            {keys.length} chave(s):{' '}
-                                            <code>{`{{${v.name}.${keys[0]}}}`}</code>
-                                          </div>
-                                        );
-                                      })()}
-                                    </>
-                                  ) : (
-                                    <input
-                                      className="sei-input"
-                                      style={{ fontSize: 12 }}
-                                      type={v.valueType === 'int' ? 'number' : 'text'}
-                                      value={v.defaultValue}
-                                      onChange={(e) =>
-                                        updateVariable(v.id, { defaultValue: e.target.value })
-                                      }
-                                      placeholder={
-                                        v.valueType === 'int'
-                                          ? 'Ex.: 10'
-                                          : v.valueType === 'list'
-                                            ? 'Ex.: ["a","b"]'
-                                            : 'Opcional'
-                                      }
-                                      disabled={running}
-                                    />
-                                  )}
-                                </div>
 
-                                <div className="sei-field">
-                                  <label>Descrição</label>
-                                  <input
-                                    className="sei-input"
-                                    style={{ fontSize: 11.5 }}
-                                    value={v.description}
-                                    onChange={(e) =>
-                                      updateVariable(v.id, { description: e.target.value })
-                                    }
-                                    placeholder="Descrição (opcional)"
-                                    disabled={running}
-                                  />
-                                </div>
+                                            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                                              <div className="sei-field">
+                                                <label>Escopo</label>
+                                                <select
+                                                  className="sei-select"
+                                                  style={{ fontSize: 12, padding: '6px 8px' }}
+                                                  value={v.scope}
+                                                  onChange={(e) =>
+                                                    updateVariable(v.id, { scope: e.target.value as VariableScope })
+                                                  }
+                                                  disabled={running}
+                                                >
+                                                  <option value="internal">Interna</option>
+                                                  <option value="input">Input</option>
+                                                  <option value="output">Output</option>
+                                                </select>
+                                              </div>
+                                              <div className="sei-field">
+                                                <label>Tipo</label>
+                                                <select
+                                                  className="sei-select"
+                                                  style={{ fontSize: 12, padding: '6px 8px' }}
+                                                  value={v.valueType}
+                                                  onChange={(e) =>
+                                                    updateVariable(v.id, {
+                                                      valueType: e.target.value as VariableValueType,
+                                                    })
+                                                  }
+                                                  disabled={running}
+                                                >
+                                                  <option value="string">string</option>
+                                                  <option value="int">int</option>
+                                                  <option value="list">list</option>
+                                                  <option value="table">table (CSV / Tabela)</option>
+                                                  <option value="dictionary">dictionary (Chave/Valor)</option>
+                                                </select>
+                                              </div>
+                                            </div>
 
-                                {capturedOutputs[v.name] !== undefined && (
-                                  <div className="flow-var-captured">
-                                    Valor: {v.name}={capturedOutputs[v.name]}
-                                  </div>
+                                            <div className="sei-field">
+                                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                                                <label style={{ margin: 0 }}>
+                                                  {v.valueType === 'table'
+                                                    ? 'Dados da Tabela (CSV / JSON)'
+                                                    : v.valueType === 'dictionary'
+                                                      ? 'Dicionário (JSON ou chave=valor)'
+                                                      : 'Valor Padrão'}
+                                                </label>
+                                                {v.valueType === 'table' && !running && (
+                                                  <label
+                                                    className="sei-btn sei-btn-secondary sei-btn-sm"
+                                                    style={{ cursor: 'pointer', margin: 0, padding: '2px 7px', fontSize: 11 }}
+                                                  >
+                                                    <Upload size={11} />
+                                                    Importar .csv
+                                                    <input
+                                                      type="file"
+                                                      accept=".csv,.txt,.json"
+                                                      style={{ display: 'none' }}
+                                                      onChange={(e) => {
+                                                        const f = e.target.files?.[0];
+                                                        if (!f) return;
+                                                        const r = new FileReader();
+                                                        r.onload = () =>
+                                                          updateVariable(v.id, { defaultValue: String(r.result || '') });
+                                                        r.readAsText(f, 'utf-8');
+                                                        e.target.value = '';
+                                                      }}
+                                                    />
+                                                  </label>
+                                                )}
+                                              </div>
+                                              {v.valueType === 'table' || v.valueType === 'dictionary' ? (
+                                                <>
+                                                  <textarea
+                                                    className="sei-textarea"
+                                                    rows={5}
+                                                    style={{ fontFamily: 'monospace', fontSize: 11 }}
+                                                    value={v.defaultValue}
+                                                    onChange={(e) =>
+                                                      updateVariable(v.id, { defaultValue: e.target.value })
+                                                    }
+                                                    placeholder={
+                                                      v.valueType === 'table'
+                                                        ? 'Simbolo,Valor,Regra\nBGIA1,320.20,BGI.F.1.VL.R5.LI'
+                                                        : '{"chave":"valor"}'
+                                                    }
+                                                    disabled={running}
+                                                  />
+                                                  {v.valueType === 'table' && (() => {
+                                                    const tbl = parseTableData(v.defaultValue);
+                                                    if (tbl.columns.length === 0) return null;
+                                                    return (
+                                                      <div className="flow-var-table-preview">
+                                                        <table>
+                                                          <thead>
+                                                            <tr>
+                                                              {tbl.columns.map((c) => (
+                                                                <th key={c}>{c}</th>
+                                                              ))}
+                                                            </tr>
+                                                          </thead>
+                                                          <tbody>
+                                                            {tbl.rows.slice(0, 8).map((r, ri) => (
+                                                              <tr key={ri}>
+                                                                {tbl.columns.map((c) => (
+                                                                  <td key={c}>{r[c]}</td>
+                                                                ))}
+                                                              </tr>
+                                                            ))}
+                                                          </tbody>
+                                                        </table>
+                                                        <div style={{ fontSize: 10, color: '#64748b', padding: '2px 6px' }}>
+                                                          {tbl.rows.length} linha(s) • {tbl.columns.length} coluna(s) • Ex:{' '}
+                                                          <code>{`{{${v.name}[0].${tbl.columns[0]}}}`}</code>
+                                                        </div>
+                                                      </div>
+                                                    );
+                                                  })()}
+                                                  {v.valueType === 'dictionary' && (() => {
+                                                    const dict = parseDictionaryData(v.defaultValue);
+                                                    const keys = Object.keys(dict);
+                                                    if (keys.length === 0) return null;
+                                                    return (
+                                                      <div style={{ fontSize: 10.5, color: '#475569', marginTop: 4 }}>
+                                                        {keys.length} chave(s):{' '}
+                                                        <code>{`{{${v.name}.${keys[0]}}}`}</code>
+                                                      </div>
+                                                    );
+                                                  })()}
+                                                </>
+                                              ) : (
+                                                <input
+                                                  className="sei-input"
+                                                  style={{ fontSize: 12 }}
+                                                  type={v.valueType === 'int' ? 'number' : 'text'}
+                                                  value={v.defaultValue}
+                                                  onChange={(e) =>
+                                                    updateVariable(v.id, { defaultValue: e.target.value })
+                                                  }
+                                                  placeholder={
+                                                    v.valueType === 'int'
+                                                      ? 'Ex.: 10'
+                                                      : v.valueType === 'list'
+                                                        ? 'Ex.: ["a","b"]'
+                                                        : 'Opcional'
+                                                  }
+                                                  disabled={running}
+                                                />
+                                              )}
+                                            </div>
+
+                                            <div className="sei-field">
+                                              <label>Descrição</label>
+                                              <input
+                                                className="sei-input"
+                                                style={{ fontSize: 11.5 }}
+                                                value={v.description}
+                                                onChange={(e) =>
+                                                  updateVariable(v.id, { description: e.target.value })
+                                                }
+                                                placeholder="Descrição (opcional)"
+                                                disabled={running}
+                                              />
+                                            </div>
+
+                                            {capturedOutputs[v.name] !== undefined && (
+                                              <div className="flow-var-captured">
+                                                Valor: {v.name}={capturedOutputs[v.name]}
+                                              </div>
+                                            )}
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  })
                                 )}
                               </div>
                             )}
@@ -6135,7 +6248,7 @@ export function FlowSection() {
                               type="text"
                               value={selectedNode.network || ''}
                               onChange={(e) => updateNode(selectedNode.id, { network: e.target.value })}
-                              placeholder="Opcional (sobrescreve o JSON)"
+                              placeholder="Ex.: em3;239.x.x.x (ou {{network_tibco}})"
                             />
                           </div>
 
@@ -7359,6 +7472,209 @@ export function FlowSection() {
               </div>
             );
           })()}
+
+          {runInputModalOpen && (
+            <div
+              style={{
+                position: 'fixed',
+                inset: 0,
+                background: 'rgba(15, 23, 42, 0.5)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                zIndex: 1100,
+                padding: 16,
+              }}
+              onClick={() => setRunInputModalOpen(false)}
+            >
+              <div
+                className="sei-card"
+                style={{
+                  width: '100%',
+                  maxWidth: 680,
+                  maxHeight: '88vh',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  margin: 0,
+                  boxShadow: '0 20px 50px rgba(0, 0, 0, 0.25)',
+                }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div
+                  className="sei-card-header"
+                  style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}
+                >
+                  <div>
+                    <h2 className="sei-card-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <Sliders size={16} />
+                      Confirmar Variáveis de Input
+                    </h2>
+                    <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>
+                      Confira os valores padrão antes de iniciar a execução. Alterações feitas aqui valem apenas para esta execução.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="sei-btn sei-btn-secondary sei-btn-sm"
+                    style={{ padding: '4px 8px' }}
+                    onClick={() => setRunInputModalOpen(false)}
+                    aria-label="Fechar"
+                  >
+                    <X size={15} />
+                  </button>
+                </div>
+
+                <form
+                  onSubmit={handleConfirmRunInputs}
+                  style={{ display: 'flex', flexDirection: 'column', minHeight: 0, flex: 1 }}
+                >
+                  <div
+                    style={{
+                      overflowY: 'auto',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 12,
+                      paddingRight: 4,
+                      maxHeight: '58vh',
+                    }}
+                  >
+                    {variables
+                      .filter((v) => v.scope === 'input' && v.name.trim())
+                      .map((v) => {
+                        const cleanName = v.name.trim();
+                        const currentVal = runInputValues[cleanName] ?? '';
+                        return (
+                          <div
+                            key={v.id}
+                            style={{
+                              border: '1px solid #dbeafe',
+                              borderRadius: 8,
+                              padding: '10px 12px',
+                              background: '#f8fafc',
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: 8,
+                                marginBottom: 6,
+                              }}
+                            >
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                                <span className="flow-var-badge flow-var-badge--input">IN</span>
+                                <code style={{ fontWeight: 700, fontSize: 13, color: 'var(--navy)' }}>
+                                  {cleanName}
+                                </code>
+                                <span style={{ fontSize: 11, color: 'var(--muted)', fontWeight: 600 }}>
+                                  ({v.valueType})
+                                </span>
+                              </div>
+                              {v.valueType === 'table' && (
+                                <label
+                                  className="sei-btn sei-btn-secondary sei-btn-sm"
+                                  style={{ cursor: 'pointer', margin: 0, padding: '2px 7px', fontSize: 11 }}
+                                >
+                                  <Upload size={11} />
+                                  Importar .csv
+                                  <input
+                                    type="file"
+                                    accept=".csv,.txt,.json"
+                                    style={{ display: 'none' }}
+                                    onChange={(e) => {
+                                      const f = e.target.files?.[0];
+                                      if (!f) return;
+                                      const r = new FileReader();
+                                      r.onload = () =>
+                                        setRunInputValues((prev) => ({
+                                          ...prev,
+                                          [cleanName]: String(r.result || ''),
+                                        }));
+                                      r.readAsText(f, 'utf-8');
+                                      e.target.value = '';
+                                    }}
+                                  />
+                                </label>
+                              )}
+                            </div>
+
+                            {v.description && (
+                              <div style={{ fontSize: 11.5, color: '#475569', marginBottom: 6 }}>
+                                {v.description}
+                              </div>
+                            )}
+
+                            {v.valueType === 'table' || v.valueType === 'dictionary' ? (
+                              <>
+                                <textarea
+                                  className="sei-textarea"
+                                  rows={4}
+                                  style={{ fontFamily: 'monospace', fontSize: 11.5, background: '#ffffff' }}
+                                  value={currentVal}
+                                  onChange={(e) =>
+                                    setRunInputValues((prev) => ({
+                                      ...prev,
+                                      [cleanName]: e.target.value,
+                                    }))
+                                  }
+                                />
+                                {v.valueType === 'table' && (() => {
+                                  const tbl = parseTableData(currentVal);
+                                  if (tbl.columns.length === 0) return null;
+                                  return (
+                                    <div style={{ fontSize: 11, color: '#475569', marginTop: 4 }}>
+                                      {tbl.rows.length} linha(s) • {tbl.columns.length} coluna(s)
+                                    </div>
+                                  );
+                                })()}
+                              </>
+                            ) : (
+                              <input
+                                className="sei-input"
+                                style={{ fontFamily: 'monospace', fontSize: 12.5, background: '#ffffff' }}
+                                type={v.valueType === 'int' ? 'number' : 'text'}
+                                value={currentVal}
+                                onChange={(e) =>
+                                  setRunInputValues((prev) => ({
+                                    ...prev,
+                                    [cleanName]: e.target.value,
+                                  }))
+                                }
+                                placeholder="(vazio)"
+                              />
+                            )}
+                          </div>
+                        );
+                      })}
+                  </div>
+
+                  <div
+                    style={{
+                      marginTop: 16,
+                      paddingTop: 12,
+                      borderTop: '1px solid var(--border)',
+                      display: 'flex',
+                      justifyContent: 'flex-end',
+                      gap: 10,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      className="sei-btn sei-btn-secondary"
+                      onClick={() => setRunInputModalOpen(false)}
+                    >
+                      Cancelar
+                    </button>
+                    <button type="submit" className="sei-btn sei-btn-primary">
+                      <Play size={14} />
+                      Confirmar e Executar
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
 
           {/* Drawer Inferior: Console do Terminal */}
           <div className="flow-console-drawer">

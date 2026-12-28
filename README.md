@@ -68,7 +68,7 @@ O **Run-QA** é uma plataforma web para criação, execução, agendamento e aud
 - **Início:** visão geral da sessão, status da API e atalhos rápidos.
 - **APIs Agente:** cadastro de servidores onde os agentes estão rodando (URL, porta e teste de descoberta). Disponível globalmente para todos os usuários nos fluxos.
 - **Bancos de Dados:** cadastro de conexões **Oracle** (padrão, via `ojdbc11` Thin — sem precisar de Instant Client), PostgreSQL, MySQL, SQL Server e H2, com **Testar Conexão**, editar, inativar e remover.
-- **Templates TIBCO:** cadastro dos arquivos JSON de configuração das tags TIBCO (`tibcoConfig` + `messages[].tags[]`). Ao carregar o `.json`, todas as tags aparecem automaticamente em uma grade editável (Tag ID, Tipo e Valor/Placeholder).
+- **Templates TIBCO:** cadastro dos arquivos JSON com `messages[].tags[]` (tags TIBCO). Ao carregar o `.json`, todas as tags aparecem automaticamente em uma grade editável (Tag ID, Tipo e Valor/Placeholder).
 - **Fluxo (Workflows):** listagem de fluxos salvos, **Importar / Exportar (`.runqa.json`)** e editor visual em tela cheia com zoom, pan (arrastar com botão do meio / Ctrl) e conexões manuais.
 - **Execuções:** histórico global de auditoria exibindo quem executou, qual workflow, status (`RUNNING`, `SUCCEEDED`, `FAILED`, `CANCELLED`), duração e console completo.
 - **Configurações:** perfil, troca de senha e gestão de usuários (para `ADMIN`).

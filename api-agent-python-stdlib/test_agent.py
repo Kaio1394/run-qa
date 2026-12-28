@@ -188,11 +188,6 @@ class TestStdlibAgent(unittest.TestCase):
     def test_tibco_send_dry_run_with_placeholders(self):
         token = make_jwt(self.secret)
         config_json = json.dumps({
-            "tibcoConfig": {
-                "daemon": "tibco.trade.daemon",
-                "network": "tibco.indicator.network",
-                "service": "tibco.indicator.service",
-            },
             "messages": [
                 {
                     "tags": [
@@ -219,6 +214,8 @@ class TestStdlibAgent(unittest.TestCase):
                 "configJson": config_json,
                 "csvContent": csv_content,
                 "daemon": "tcp:10.0.0.1:7500",
+                "network": "em3;239.0.0.1",
+                "service": "7500",
                 "baseDate": "20261221",
                 "dryRun": True,
             },

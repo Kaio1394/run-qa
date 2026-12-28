@@ -119,7 +119,10 @@ Resposta:
 **Exemplo `POST /api/v1/tibco/send`:**
 ```json
 {
-  "configJson": "{\"tibcoConfig\":{\"daemon\":\"tcp:host:9025\",\"network\":\"em3;239.x.x.x\",\"service\":\"4250\"},\"messages\":[{\"tags\":[{\"20000\":{\"type\":\"FIX\",\"value\":\"@MESSAGE@\"}}]}]}",
+  "configJson": "{\"messages\":[{\"tags\":[{\"20000\":{\"type\":\"FIX\",\"value\":\"@MESSAGE@\"}}]}]}",
+  "daemon": "tcp:host:9025",
+  "network": "em3;239.x.x.x",
+  "service": "4250",
   "csvContent": "subject;mensagem\nV2.GPS.MAESTRO.RESET;8=FIXT.1.1|35=UMR|52=@DATETIME@",
   "tibrvLibPath": "/opt/tibco/tibrv/8.5/lib",
   "fixPipeToSoh": true,

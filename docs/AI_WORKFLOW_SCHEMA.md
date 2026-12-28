@@ -256,7 +256,7 @@ Suporta múltiplos comandos separados por `;` (executados em transação única 
 }
 ```
 - `csvSource`: `"content"` (CSV embutido em `csvContent`) | `"path"` (caminho do CSV no servidor do agente em `csvPath`).
-- `daemon`, `network`, `service`: opcionais — quando preenchidos (aceitam `{{var}}`), sobrescrevem o `tibcoConfig` do template.
+- `daemon`, `network`, `service`: parâmetros de conexão TIBCO Rendezvous (aceitam `{{var}}`), informados diretamente no nó.
 - `fixPipeToSoh`: `true` converte `|` para `\x01` (SOH) e calcula automaticamente `9=BodyLength` e `10=CheckSum` em tags `FIX`.
 - Placeholders nativos suportados pelo agente TIBCO: `@MESSAGE@`, `@DATE@` (`YYYYMMDD`), `@DATETIME@` (`YYYYMMDDHHMMSSmmm`), `@MILLISECONDS@`, `@COUNT_MILLISECONDS@`, `@COUNTER@`, `@SEQ_NUM(nome)@`.
 
