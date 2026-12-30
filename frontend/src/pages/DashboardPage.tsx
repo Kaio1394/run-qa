@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { CalendarClock, Database, Globe, History, Home, Radio, Server, Settings, LogOut, ShieldCheck, Terminal, Workflow } from 'lucide-react';
+import { CalendarClock, Database, Globe, History, Home, Radio, ScrollText, Server, Settings, LogOut, ShieldCheck, Terminal, Workflow } from 'lucide-react';
 import { ApiVersionDto, getApiVersion, UserDto } from '../api/client';
 import { useI18n } from '../i18n/I18nContext';
 import { HomeSection } from '../components/HomeSection';
@@ -11,11 +11,13 @@ import { SettingsSection } from '../components/SettingsSection';
 import { TibcoTemplatesSection } from '../components/TibcoTemplatesSection';
 import { DbConnectionsSection } from '../components/DbConnectionsSection';
 import { ScriptCardsSection } from '../components/ScriptCardsSection';
+import { LogViewerSection } from '../components/LogViewerSection';
 
 export type ActiveTab =
   | 'home'
   | 'agent-apis'
   | 'script-cards'
+  | 'log-viewer'
   | 'db-connections'
   | 'tibco-templates'
   | 'flow'
@@ -146,6 +148,14 @@ export function DashboardPage({ user, onLogout }: DashboardPageProps) {
             </button>
             <button
               type="button"
+              className={`sei-nav-item ${activeTab === 'log-viewer' ? 'active' : ''}`}
+              onClick={() => setActiveTab('log-viewer')}
+            >
+              <ScrollText size={16} />
+              {t('nav.logViewer')}
+            </button>
+            <button
+              type="button"
               className={`sei-nav-item ${activeTab === 'db-connections' ? 'active' : ''}`}
               onClick={() => setActiveTab('db-connections')}
             >
@@ -206,6 +216,7 @@ export function DashboardPage({ user, onLogout }: DashboardPageProps) {
           )}
           {activeTab === 'agent-apis' && <AgentApisSection user={user} />}
           {activeTab === 'script-cards' && <ScriptCardsSection />}
+          {activeTab === 'log-viewer' && <LogViewerSection />}
           {activeTab === 'db-connections' && <DbConnectionsSection />}
           {activeTab === 'tibco-templates' && <TibcoTemplatesSection />}
           {activeTab === 'flow' && <FlowSection />}
