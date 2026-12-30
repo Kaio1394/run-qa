@@ -3,8 +3,11 @@ import {
   AlertCircle,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
+  Eye,
   FolderSearch,
+  History,
   Loader2,
   Pencil,
   Play,
@@ -17,6 +20,7 @@ import {
   Square,
   Terminal,
   Trash2,
+  User,
   X,
   XCircle,
 } from 'lucide-react';
@@ -32,11 +36,13 @@ import {
   getAgentApis,
   getAgentScriptStatus,
   getScriptCards,
+  getWorkflowExecutions,
   resolveAgentBaseUrl,
   ScriptCardCategory,
   ScriptCardDto,
   startWorkflowExecution,
   updateScriptCard,
+  WorkflowExecutionDto,
   WorkflowExecutionStatus,
 } from '../api/client';
 
@@ -108,6 +114,52 @@ function suggestCardNameFromPath(scriptPath: string, includeParent: boolean): st
   return file.slice(0, 150);
 }
 
+const SCRIPT_EXEC_PREFIX = '[Script] ';
+
+function stripScriptPrefix(name: string): string {
+  return name.startsWith(SCRIPT_EXEC_PREFIX) ? name.slice(SCRIPT_EXEC_PREFIX.length) : name;
+}
+
+function formatDurationMs(ms: number | null): string {
+  if (ms === null || ms === undefined) return '—';
+  if (ms < 1000) return `${ms} ms`;
+  return `${(ms / 1000).toFixed(1)} s`;
+}
+
+function renderExecStatusBadge(status: WorkflowExecutionStatus) {
+  if (status === 'SUCCEEDED') {
+    return (
+      <span className="sei-status-badge sei-status-badge--active">
+        <CheckCircle2 size={12} />
+        Sucesso
+      </span>
+    );
+  }
+  if (status === 'FAILED') {
+    return (
+      <span
+        className="sei-status-badge"
+        style={{ background: 'var(--danger-bg)', color: 'var(--danger)' }}
+      >
+        <XCircle size={12} />
+        Falhou
+      </span>
+    );
+  }
+  if (status === 'RUNNING') {
+    return (
+      <span
+        className="sei-status-badge"
+        style={{ background: '#e0f2fe', color: '#0369a1' }}
+      >
+        <Clock size={12} />
+        Em execução
+      </span>
+    );
+  }
+  return <span className="sei-status-badge sei-status-badge--inactive">Cancelado</span>;
+}
+
 interface ActiveRunModal {
   card: ScriptCardDto;
   agentName: string;
@@ -122,8 +174,10 @@ interface ActiveRunModal {
 }
 
 export function ScriptCardsSection() {
+  const [activeSubTab, setActiveSubTab] = useState<'cards' | 'history'>('cards');
   const [cards, setCards] = useState<ScriptCardDto[]>([]);
   const [agents, setAgents] = useState<AgentApiDto[]>([]);
+  const [executions, setExecutions] = useState<WorkflowExecutionDto[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
@@ -131,6 +185,12 @@ export function ScriptCardsSection() {
   // Filters
   const [searchText, setSearchText] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<'ALL' | ScriptCardCategory>('ALL');
+
+  // History filters & log viewer modal
+  const [historySearch, setHistorySearch] = useState('');
+  const [historyStatusFilter, setHistoryStatusFilter] = useState<'ALL' | WorkflowExecutionStatus>('ALL');
+  const [selectedHistoryExec, setSelectedHistoryExec] = useState<WorkflowExecutionDto | null>(null);
+  const [copiedHistoryOutput, setCopiedHistoryOutput] = useState(false);
 
   // Create / Edit modal
   const [formOpen, setFormOpen] = useState(false);
@@ -165,13 +225,27 @@ export function ScriptCardsSection() {
   const [importingDiscovered, setImportingDiscovered] = useState(false);
   const [copiedDiscovered, setCopiedDiscovered] = useState(false);
 
+  const loadExecutionsOnly = useCallback(async () => {
+    try {
+      const execList = await getWorkflowExecutions();
+      setExecutions(execList.filter((ex) => ex.workflowName.startsWith(SCRIPT_EXEC_PREFIX)));
+    } catch {
+      // non-blocking
+    }
+  }, []);
+
   const loadData = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [cardsList, agentsList] = await Promise.all([getScriptCards(), getAgentApis()]);
+      const [cardsList, agentsList, execList] = await Promise.all([
+        getScriptCards(),
+        getAgentApis(),
+        getWorkflowExecutions().catch(() => [] as WorkflowExecutionDto[]),
+      ]);
       setCards(cardsList);
       setAgents(agentsList);
+      setExecutions(execList.filter((ex) => ex.workflowName.startsWith(SCRIPT_EXEC_PREFIX)));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao carregar cards de scripts.');
     } finally {
@@ -199,6 +273,36 @@ export function ScriptCardsSection() {
     for (const a of agents) map.set(a.id, a);
     return map;
   }, [agents]);
+
+  const cardByNameLower = useMemo(() => {
+    const map = new Map<string, ScriptCardDto>();
+    for (const c of cards) map.set(c.name.trim().toLowerCase(), c);
+    return map;
+  }, [cards]);
+
+  const lastExecutionByCardName = useMemo(() => {
+    const map = new Map<string, WorkflowExecutionDto>();
+    for (const ex of executions) {
+      const key = stripScriptPrefix(ex.workflowName).trim().toLowerCase();
+      if (!map.has(key)) {
+        map.set(key, ex);
+      }
+    }
+    return map;
+  }, [executions]);
+
+  const filteredHistory = useMemo(() => {
+    const q = historySearch.trim().toLowerCase();
+    return executions.filter((ex) => {
+      if (historyStatusFilter !== 'ALL' && ex.status !== historyStatusFilter) return false;
+      if (!q) return true;
+      return (
+        stripScriptPrefix(ex.workflowName).toLowerCase().includes(q) ||
+        ex.executedBy.toLowerCase().includes(q) ||
+        ex.status.toLowerCase().includes(q)
+      );
+    });
+  }, [executions, historySearch, historyStatusFilter]);
 
   const filteredCards = useMemo(() => {
     const q = searchText.trim().toLowerCase();
@@ -566,7 +670,9 @@ export function ScriptCardsSection() {
           consoleOutput: `$ ${command}\n\n${finalOutput}`,
           errorMessage: finalErr,
           durationMs: Date.now() - startedAt,
-        }).catch(() => {});
+        })
+          .then(() => loadExecutionsOnly())
+          .catch(() => {});
       }
     } catch (err) {
       if (runTokenRef.current !== currentRunToken) return;
@@ -588,7 +694,9 @@ export function ScriptCardsSection() {
           consoleOutput: `$ ${command}\n\n[ERRO] ${msg}`,
           errorMessage: msg,
           durationMs: Date.now() - startedAt,
-        }).catch(() => {});
+        })
+          .then(() => loadExecutionsOnly())
+          .catch(() => {});
       }
     }
   };
@@ -703,55 +811,235 @@ export function ScriptCardsSection() {
           style={{
             marginTop: 14,
             display: 'flex',
+            gap: 8,
+            borderBottom: '1px solid var(--border)',
+            paddingBottom: 10,
             flexWrap: 'wrap',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 10,
           }}
         >
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-            {(['ALL', 'START', 'STOP', 'CLEANUP', 'RESTART', 'CUSTOM'] as const).map((cat) => {
-              const active = categoryFilter === cat;
-              const label = cat === 'ALL' ? `Todos (${cards.length})` : CATEGORY_META[cat].label;
-              return (
+          <button
+            type="button"
+            className={`sei-btn sei-btn-sm ${activeSubTab === 'cards' ? 'sei-btn-primary' : 'sei-btn-secondary'}`}
+            onClick={() => setActiveSubTab('cards')}
+          >
+            <Terminal size={14} />
+            Cards (.sh) ({cards.length})
+          </button>
+          <button
+            type="button"
+            className={`sei-btn sei-btn-sm ${activeSubTab === 'history' ? 'sei-btn-primary' : 'sei-btn-secondary'}`}
+            onClick={() => {
+              setActiveSubTab('history');
+              loadExecutionsOnly();
+            }}
+          >
+            <History size={14} />
+            Histórico de Execuções ({executions.length})
+          </button>
+        </div>
+
+        {activeSubTab === 'cards' ? (
+          <div
+            style={{
+              marginTop: 12,
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+            }}
+          >
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+              {(['ALL', 'START', 'STOP', 'CLEANUP', 'RESTART', 'CUSTOM'] as const).map((cat) => {
+                const active = categoryFilter === cat;
+                const label = cat === 'ALL' ? `Todos (${cards.length})` : CATEGORY_META[cat].label;
+                return (
+                  <button
+                    key={cat}
+                    type="button"
+                    onClick={() => setCategoryFilter(cat)}
+                    className={`sei-btn sei-btn-sm ${active ? 'sei-btn-primary' : 'sei-btn-secondary'}`}
+                    style={{ padding: '4px 10px', fontSize: 12 }}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div style={{ position: 'relative', minWidth: 240, flex: '0 1 300px' }}>
+              <Search
+                size={14}
+                style={{
+                  position: 'absolute',
+                  left: 10,
+                  top: '50%',
+                  transform: 'translateY(-50%)',
+                  color: '#64748b',
+                  pointerEvents: 'none',
+                }}
+              />
+              <input
+                className="sei-input"
+                style={{ paddingLeft: 30, fontSize: 12.5 }}
+                type="text"
+                value={searchText}
+                onChange={(e) => setSearchText(e.target.value)}
+                placeholder="Filtrar por nome, .sh ou agente..."
+              />
+            </div>
+          </div>
+        ) : (
+          <div
+            style={{
+              marginTop: 12,
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+            }}
+          >
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+              {(
+                [
+                  { key: 'ALL', label: `Todos (${executions.length})` },
+                  { key: 'SUCCEEDED', label: 'Sucesso' },
+                  { key: 'FAILED', label: 'Falhou' },
+                  { key: 'RUNNING', label: 'Em execução' },
+                  { key: 'CANCELLED', label: 'Cancelado' },
+                ] as const
+              ).map((item) => (
                 <button
-                  key={cat}
+                  key={item.key}
                   type="button"
-                  onClick={() => setCategoryFilter(cat)}
-                  className={`sei-btn sei-btn-sm ${active ? 'sei-btn-primary' : 'sei-btn-secondary'}`}
+                  onClick={() => setHistoryStatusFilter(item.key)}
+                  className={`sei-btn sei-btn-sm ${historyStatusFilter === item.key ? 'sei-btn-primary' : 'sei-btn-secondary'}`}
                   style={{ padding: '4px 10px', fontSize: 12 }}
                 >
-                  {label}
+                  {item.label}
                 </button>
-              );
-            })}
-          </div>
+              ))}
+            </div>
 
-          <div style={{ position: 'relative', minWidth: 240, flex: '0 1 300px' }}>
-            <Search
-              size={14}
-              style={{
-                position: 'absolute',
-                left: 10,
-                top: '50%',
-                transform: 'translateY(-50%)',
-                color: '#64748b',
-                pointerEvents: 'none',
-              }}
-            />
-            <input
-              className="sei-input"
-              style={{ paddingLeft: 30, fontSize: 12.5 }}
-              type="text"
-              value={searchText}
-              onChange={(e) => setSearchText(e.target.value)}
-              placeholder="Filtrar por nome, .sh ou agente..."
-            />
+            <div style={{ position: 'relative', minWidth: 240, flex: '0 1 300px' }}>
+              <Search
+                size={14}
+                style={{
+                  position: 'absolute',
+                  left: 10,
+                  top: '50%',
+                  transform: 'translateY(-50%)',
+                  color: '#64748b',
+                  pointerEvents: 'none',
+                }}
+              />
+              <input
+                className="sei-input"
+                style={{ paddingLeft: 30, fontSize: 12.5 }}
+                type="text"
+                value={historySearch}
+                onChange={(e) => setHistorySearch(e.target.value)}
+                placeholder="Filtrar por script ou usuário..."
+              />
+            </div>
           </div>
-        </div>
+        )}
       </section>
 
-      {loading ? (
+      {activeSubTab === 'history' ? (
+        <section className="sei-card">
+          <div className="sei-card-header">
+            <h2 className="sei-card-title">
+              Execuções de Scripts (.sh) ({filteredHistory.length})
+            </h2>
+          </div>
+
+          <div className="sei-table-wrap">
+            <table className="sei-table">
+              <thead>
+                <tr>
+                  <th>Script</th>
+                  <th>Executado por</th>
+                  <th>Status</th>
+                  <th>Início</th>
+                  <th>Duração</th>
+                  <th style={{ textAlign: 'right' }}>Ações</th>
+                </tr>
+              </thead>
+              <tbody>
+                {loading ? (
+                  <tr>
+                    <td colSpan={6} style={{ textAlign: 'center', color: 'var(--muted)' }}>
+                      Carregando histórico...
+                    </td>
+                  </tr>
+                ) : filteredHistory.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} style={{ textAlign: 'center', color: 'var(--muted)' }}>
+                      Nenhuma execução de script registrada ainda.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredHistory.map((ex) => {
+                    const scriptName = stripScriptPrefix(ex.workflowName);
+                    const matchingCard = cardByNameLower.get(scriptName.trim().toLowerCase());
+                    return (
+                      <tr key={ex.id}>
+                        <td style={{ fontWeight: 600 }}>
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                            <Terminal size={14} color="var(--navy)" />
+                            {scriptName}
+                          </span>
+                        </td>
+                        <td>
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                            <User size={13} color="var(--muted)" />
+                            {ex.executedBy}
+                          </span>
+                        </td>
+                        <td>{renderExecStatusBadge(ex.status)}</td>
+                        <td style={{ fontSize: 12, color: 'var(--muted)' }}>
+                          {new Date(ex.startedAt).toLocaleString('pt-BR')}
+                        </td>
+                        <td style={{ fontSize: 12, color: 'var(--muted)' }}>
+                          {formatDurationMs(ex.durationMs)}
+                        </td>
+                        <td style={{ textAlign: 'right' }}>
+                          <div style={{ display: 'inline-flex', gap: 6 }}>
+                            <button
+                              type="button"
+                              className="sei-btn sei-btn-secondary sei-btn-sm"
+                              onClick={() => {
+                                setCopiedHistoryOutput(false);
+                                setSelectedHistoryExec(ex);
+                              }}
+                            >
+                              <Eye size={13} />
+                              Ver Saída
+                            </button>
+                            {matchingCard && (
+                              <button
+                                type="button"
+                                className="sei-btn sei-btn-primary sei-btn-sm"
+                                title={`Executar novamente "${matchingCard.name}"`}
+                                onClick={() => handleExecuteCard(matchingCard)}
+                              >
+                                <RotateCw size={13} />
+                                Reexecutar
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      ) : loading ? (
         <section className="sei-card" style={{ textAlign: 'center', color: 'var(--muted)', padding: 32 }}>
           Carregando cards de scripts...
         </section>
@@ -905,7 +1193,52 @@ export function ScriptCardsSection() {
                   }}
                 >
                   <span style={{ fontSize: 11, color: '#64748b' }}>
-                    Timeout: {card.timeoutSeconds || 120}s
+                    {(() => {
+                      const lastExec = lastExecutionByCardName.get(card.name.trim().toLowerCase());
+                      if (!lastExec) return `Timeout: ${card.timeoutSeconds || 120}s`;
+                      const statusLabel =
+                        lastExec.status === 'SUCCEEDED'
+                          ? 'Sucesso'
+                          : lastExec.status === 'FAILED'
+                            ? 'Falhou'
+                            : lastExec.status === 'RUNNING'
+                              ? 'Executando'
+                              : 'Cancelado';
+                      const statusColor =
+                        lastExec.status === 'SUCCEEDED'
+                          ? '#15803d'
+                          : lastExec.status === 'FAILED'
+                            ? '#dc2626'
+                            : '#0369a1';
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCopiedHistoryOutput(false);
+                            setSelectedHistoryExec(lastExec);
+                          }}
+                          style={{
+                            border: 'none',
+                            background: 'transparent',
+                            padding: 0,
+                            cursor: 'pointer',
+                            fontSize: 11,
+                            color: '#475569',
+                            textAlign: 'left',
+                          }}
+                          title="Clique para abrir o log da última execução"
+                        >
+                          Última:{' '}
+                          <strong style={{ color: statusColor }}>{statusLabel}</strong> •{' '}
+                          {new Date(lastExec.startedAt).toLocaleString('pt-BR', {
+                            day: '2-digit',
+                            month: '2-digit',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </button>
+                      );
+                    })()}
                   </span>
                   <button
                     type="button"
@@ -1433,6 +1766,168 @@ export function ScriptCardsSection() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal de Saída do Histórico */}
+      {selectedHistoryExec && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.65)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 1300,
+            padding: 18,
+          }}
+          onClick={() => setSelectedHistoryExec(null)}
+        >
+          <div
+            style={{
+              width: '100%',
+              maxWidth: 900,
+              height: '76vh',
+              background: '#0f172a',
+              color: '#e2e8f0',
+              borderRadius: 10,
+              border: '1px solid #334155',
+              boxShadow: '0 24px 64px rgba(0,0,0,0.5)',
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden',
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div
+              style={{
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 12,
+                padding: '12px 16px',
+                background: '#003366',
+                borderBottom: '1px solid #1e3a5f',
+                flexWrap: 'wrap',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                <History size={18} color="#38bdf8" />
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontWeight: 700, fontSize: 14.5, color: '#ffffff' }}>
+                    {stripScriptPrefix(selectedHistoryExec.workflowName)}
+                  </div>
+                  <div style={{ fontSize: 11.5, color: '#cbd5e1' }}>
+                    Executado por <strong>{selectedHistoryExec.executedBy}</strong> •{' '}
+                    {new Date(selectedHistoryExec.startedAt).toLocaleString('pt-BR')} • Duração:{' '}
+                    {formatDurationMs(selectedHistoryExec.durationMs)}
+                  </div>
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                {renderExecStatusBadge(selectedHistoryExec.status)}
+                <button
+                  type="button"
+                  className="sei-btn sei-btn-ghost-light sei-btn-sm"
+                  onClick={() => setSelectedHistoryExec(null)}
+                  aria-label="Fechar"
+                >
+                  <X size={15} />
+                </button>
+              </div>
+            </div>
+
+            {selectedHistoryExec.errorMessage && (
+              <div
+                style={{
+                  padding: '8px 16px',
+                  background: 'rgba(220, 38, 38, 0.18)',
+                  borderBottom: '1px solid rgba(239, 68, 68, 0.35)',
+                  color: '#fca5a5',
+                  fontSize: 12.5,
+                }}
+              >
+                <strong>Erro:</strong> {selectedHistoryExec.errorMessage}
+              </div>
+            )}
+
+            <pre
+              style={{
+                flex: 1,
+                margin: 0,
+                padding: '14px 16px',
+                overflow: 'auto',
+                fontFamily: 'Consolas, "Fira Code", ui-monospace, monospace',
+                fontSize: 12.5,
+                lineHeight: 1.55,
+                color: '#e2e8f0',
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+              }}
+            >
+              {selectedHistoryExec.consoleOutput || '(Sem saída registrada para esta execução.)'}
+            </pre>
+
+            <div
+              style={{
+                padding: '10px 16px',
+                background: '#1e293b',
+                borderTop: '1px solid #334155',
+                display: 'flex',
+                justifyContent: 'flex-end',
+                alignItems: 'center',
+                gap: 8,
+              }}
+            >
+              <button
+                type="button"
+                className="sei-btn sei-btn-secondary sei-btn-sm"
+                disabled={!selectedHistoryExec.consoleOutput}
+                onClick={async () => {
+                  if (!selectedHistoryExec.consoleOutput) return;
+                  try {
+                    await navigator.clipboard.writeText(selectedHistoryExec.consoleOutput);
+                    setCopiedHistoryOutput(true);
+                    window.setTimeout(() => setCopiedHistoryOutput(false), 1800);
+                  } catch {
+                    // ignore
+                  }
+                }}
+              >
+                {copiedHistoryOutput ? <Check size={13} /> : <Copy size={13} />}
+                {copiedHistoryOutput ? 'Copiado!' : 'Copiar Saída'}
+              </button>
+
+              {(() => {
+                const scriptName = stripScriptPrefix(selectedHistoryExec.workflowName);
+                const matchingCard = cardByNameLower.get(scriptName.trim().toLowerCase());
+                if (!matchingCard) return null;
+                return (
+                  <button
+                    type="button"
+                    className="sei-btn sei-btn-primary sei-btn-sm"
+                    onClick={() => {
+                      setSelectedHistoryExec(null);
+                      handleExecuteCard(matchingCard);
+                    }}
+                  >
+                    <RotateCw size={13} />
+                    Reexecutar
+                  </button>
+                );
+              })()}
+
+              <button
+                type="button"
+                className="sei-btn sei-btn-secondary sei-btn-sm"
+                onClick={() => setSelectedHistoryExec(null)}
+              >
+                Fechar
+              </button>
+            </div>
           </div>
         </div>
       )}
