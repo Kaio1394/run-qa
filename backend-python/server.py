@@ -203,6 +203,24 @@ CREATE TABLE IF NOT EXISTS tb_db_connections (
 );
 
 CREATE INDEX IF NOT EXISTS idx_db_connections_active ON tb_db_connections(active);
+
+CREATE TABLE IF NOT EXISTS tb_script_cards (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    category TEXT NOT NULL DEFAULT 'CUSTOM',
+    description TEXT,
+    agent_id TEXT NOT NULL,
+    script_path TEXT NOT NULL,
+    arguments TEXT,
+    working_directory TEXT,
+    timeout_seconds INTEGER NOT NULL DEFAULT 120,
+    created_by TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_script_cards_name ON tb_script_cards(name);
+CREATE INDEX IF NOT EXISTS idx_script_cards_agent ON tb_script_cards(agent_id);
 """
 
 
@@ -418,6 +436,23 @@ def row_to_tibco_template(row):
         "name": row["name"],
         "description": row["description"],
         "configJson": row["config_json"],
+        "createdBy": row["created_by"],
+        "createdAt": row["created_at"],
+        "updatedAt": row["updated_at"],
+    }
+
+
+def row_to_script_card(row):
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "category": row["category"],
+        "description": row["description"],
+        "agentId": row["agent_id"],
+        "scriptPath": row["script_path"],
+        "arguments": row["arguments"],
+        "workingDirectory": row["working_directory"],
+        "timeoutSeconds": row["timeout_seconds"],
         "createdBy": row["created_by"],
         "createdAt": row["created_at"],
         "updatedAt": row["updated_at"],
@@ -1087,6 +1122,125 @@ def handle_delete_tibco_template(body):
     return 204, None
 
 
+def _norm_script_category(val):
+    raw = str(val or "").strip().upper()
+    if raw in ("START", "STOP", "CLEANUP", "RESTART", "CUSTOM"):
+        return raw
+    return "CUSTOM"
+
+
+def handle_list_script_cards():
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM tb_script_cards ORDER BY updated_at DESC").fetchall()
+    return 200, [row_to_script_card(r) for r in rows]
+
+
+def handle_create_script_card(body, user):
+    name = str(body.get("name") or "").strip()
+    agent_id = str(body.get("agentId") or "").strip()
+    script_path = str(body.get("scriptPath") or "").strip()
+    if not name or len(name) > 150:
+        raise ApiError(400, "Nome do card é obrigatório (máx. 150 caracteres).")
+    if not agent_id:
+        raise ApiError(400, "Selecione um Agente API.")
+    if not script_path or len(script_path) > 500:
+        raise ApiError(400, "Caminho do script .sh é obrigatório (máx. 500 caracteres).")
+
+    category = _norm_script_category(body.get("category"))
+    timeout_seconds = body.get("timeoutSeconds")
+    if timeout_seconds is None:
+        timeout_seconds = 120
+    else:
+        try:
+            timeout_seconds = max(1, min(3600, int(timeout_seconds)))
+        except Exception:
+            timeout_seconds = 120
+
+    with get_conn() as conn:
+        if conn.execute("SELECT id FROM tb_script_cards WHERE name = ?", (name,)).fetchone():
+            raise ApiError(400, "Já existe um card cadastrado com o nome '%s'." % name)
+        cid = str(uuid.uuid4())
+        ts = now_iso()
+        conn.execute(
+            """
+            INSERT INTO tb_script_cards
+              (id, name, category, description, agent_id, script_path, arguments, working_directory, timeout_seconds, created_by, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                cid,
+                name,
+                category,
+                norm_opt(body.get("description")),
+                agent_id,
+                script_path,
+                norm_opt(body.get("arguments")),
+                norm_opt(body.get("workingDirectory")),
+                timeout_seconds,
+                user["username"],
+                ts,
+                ts,
+            ),
+        )
+        row = conn.execute("SELECT * FROM tb_script_cards WHERE id = ?", (cid,)).fetchone()
+    return 201, row_to_script_card(row)
+
+
+def handle_update_script_card(body):
+    cid = str(body.get("id") or "").strip()
+    if not cid:
+        raise ApiError(400, "ID do card é obrigatório.")
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM tb_script_cards WHERE id = ?", (cid,)).fetchone()
+        if row is None:
+            raise ApiError(404, "Card de script não encontrado.")
+
+        name = row["name"]
+        if body.get("name") is not None and str(body.get("name")).strip():
+            new_n = str(body.get("name")).strip()
+            if new_n.lower() != name.lower():
+                if conn.execute("SELECT id FROM tb_script_cards WHERE name = ?", (new_n,)).fetchone():
+                    raise ApiError(400, "Já existe um card cadastrado com o nome '%s'." % new_n)
+            name = new_n
+
+        category = _norm_script_category(body.get("category")) if body.get("category") is not None else row["category"]
+        desc = norm_opt(body.get("description")) if "description" in body else row["description"]
+        agent_id = str(body.get("agentId")).strip() if body.get("agentId") else row["agent_id"]
+        script_path = str(body.get("scriptPath")).strip() if (body.get("scriptPath") is not None and str(body.get("scriptPath")).strip()) else row["script_path"]
+        arguments = norm_opt(body.get("arguments")) if "arguments" in body else row["arguments"]
+        working_dir = norm_opt(body.get("workingDirectory")) if "workingDirectory" in body else row["working_directory"]
+        timeout_seconds = row["timeout_seconds"]
+        if body.get("timeoutSeconds") is not None:
+            try:
+                timeout_seconds = max(1, min(3600, int(body.get("timeoutSeconds"))))
+            except Exception:
+                pass
+        ts = now_iso()
+
+        conn.execute(
+            """
+            UPDATE tb_script_cards
+               SET name = ?, category = ?, description = ?, agent_id = ?, script_path = ?,
+                   arguments = ?, working_directory = ?, timeout_seconds = ?, updated_at = ?
+             WHERE id = ?
+            """,
+            (name, category, desc, agent_id, script_path, arguments, working_dir, timeout_seconds, ts, cid),
+        )
+        updated = conn.execute("SELECT * FROM tb_script_cards WHERE id = ?", (cid,)).fetchone()
+    return 200, row_to_script_card(updated)
+
+
+def handle_delete_script_card(body):
+    cid = str(body.get("id") or "").strip()
+    if not cid:
+        raise ApiError(400, "ID do card é obrigatório.")
+    with get_conn() as conn:
+        if not conn.execute("SELECT id FROM tb_script_cards WHERE id = ?", (cid,)).fetchone():
+            raise ApiError(404, "Card de script não encontrado.")
+        conn.execute("DELETE FROM tb_script_cards WHERE id = ?", (cid,))
+    return 204, None
+
+
 def handle_list_db_connections():
     with get_conn() as conn:
         rows = conn.execute("SELECT * FROM tb_db_connections ORDER BY LOWER(name) ASC").fetchall()
@@ -1432,6 +1586,22 @@ class BackendRequestHandler(BaseHTTPRequestHandler):
                     code, res = handle_update_tibco_template(self._read_json_body())
                 elif method == "DELETE":
                     code, res = handle_delete_tibco_template(self._read_json_body())
+                else:
+                    raise ApiError(405, "Método não permitido.")
+                self._send_json(code, res)
+                return
+
+            # Script Cards (.sh)
+            if path == "/api/v1/script-cards":
+                user = self._authenticate()
+                if method == "GET":
+                    code, res = handle_list_script_cards()
+                elif method == "POST":
+                    code, res = handle_create_script_card(self._read_json_body(), user)
+                elif method == "PUT":
+                    code, res = handle_update_script_card(self._read_json_body())
+                elif method == "DELETE":
+                    code, res = handle_delete_script_card(self._read_json_body())
                 else:
                     raise ApiError(405, "Método não permitido.")
                 self._send_json(code, res)

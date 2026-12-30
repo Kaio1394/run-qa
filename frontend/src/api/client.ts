@@ -800,3 +800,65 @@ export function runScheduleNow(id: string): Promise<WorkflowScheduleDto> {
     method: 'POST',
   });
 }
+
+// Script Cards (.sh quick actions via Agent API)
+export type ScriptCardCategory = 'START' | 'STOP' | 'CLEANUP' | 'RESTART' | 'CUSTOM';
+
+export interface ScriptCardDto {
+  id: string;
+  name: string;
+  category: ScriptCardCategory;
+  description: string | null;
+  agentId: string;
+  scriptPath: string;
+  arguments: string | null;
+  workingDirectory: string | null;
+  timeoutSeconds: number;
+  createdBy: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function getScriptCards(): Promise<ScriptCardDto[]> {
+  return request<ScriptCardDto[]>('/api/v1/script-cards', { method: 'GET' });
+}
+
+export function createScriptCard(payload: {
+  name: string;
+  category?: ScriptCardCategory;
+  description?: string;
+  agentId: string;
+  scriptPath: string;
+  arguments?: string;
+  workingDirectory?: string;
+  timeoutSeconds?: number;
+}): Promise<ScriptCardDto> {
+  return request<ScriptCardDto>('/api/v1/script-cards', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateScriptCard(payload: {
+  id: string;
+  name?: string;
+  category?: ScriptCardCategory;
+  description?: string;
+  agentId?: string;
+  scriptPath?: string;
+  arguments?: string;
+  workingDirectory?: string;
+  timeoutSeconds?: number;
+}): Promise<ScriptCardDto> {
+  return request<ScriptCardDto>('/api/v1/script-cards', {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteScriptCard(id: string): Promise<void> {
+  return request<void>('/api/v1/script-cards', {
+    method: 'DELETE',
+    body: JSON.stringify({ id }),
+  });
+}

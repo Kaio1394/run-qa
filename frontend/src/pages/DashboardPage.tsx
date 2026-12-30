@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { CalendarClock, Database, Globe, History, Home, Radio, Server, Settings, LogOut, ShieldCheck, Workflow } from 'lucide-react';
+import { CalendarClock, Database, Globe, History, Home, Radio, Server, Settings, LogOut, ShieldCheck, Terminal, Workflow } from 'lucide-react';
 import { ApiVersionDto, getApiVersion, UserDto } from '../api/client';
 import { useI18n } from '../i18n/I18nContext';
 import { HomeSection } from '../components/HomeSection';
@@ -10,10 +10,12 @@ import { ExecutionsSection } from '../components/ExecutionsSection';
 import { SettingsSection } from '../components/SettingsSection';
 import { TibcoTemplatesSection } from '../components/TibcoTemplatesSection';
 import { DbConnectionsSection } from '../components/DbConnectionsSection';
+import { ScriptCardsSection } from '../components/ScriptCardsSection';
 
 export type ActiveTab =
   | 'home'
   | 'agent-apis'
+  | 'script-cards'
   | 'db-connections'
   | 'tibco-templates'
   | 'flow'
@@ -136,6 +138,14 @@ export function DashboardPage({ user, onLogout }: DashboardPageProps) {
             </button>
             <button
               type="button"
+              className={`sei-nav-item ${activeTab === 'script-cards' ? 'active' : ''}`}
+              onClick={() => setActiveTab('script-cards')}
+            >
+              <Terminal size={16} />
+              {t('nav.scriptCards')}
+            </button>
+            <button
+              type="button"
               className={`sei-nav-item ${activeTab === 'db-connections' ? 'active' : ''}`}
               onClick={() => setActiveTab('db-connections')}
             >
@@ -195,6 +205,7 @@ export function DashboardPage({ user, onLogout }: DashboardPageProps) {
             />
           )}
           {activeTab === 'agent-apis' && <AgentApisSection user={user} />}
+          {activeTab === 'script-cards' && <ScriptCardsSection />}
           {activeTab === 'db-connections' && <DbConnectionsSection />}
           {activeTab === 'tibco-templates' && <TibcoTemplatesSection />}
           {activeTab === 'flow' && <FlowSection />}

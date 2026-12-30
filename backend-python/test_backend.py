@@ -233,6 +233,41 @@ class TestStdlibBackend(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(tpl_upd["name"], "UMDF Trade v2")
 
+        # 10b. Script Cards (.sh) CRUD
+        code, card = self._req(
+            "POST",
+            "/api/v1/script-cards",
+            body={
+                "name": "Start GPS",
+                "category": "START",
+                "description": "Sobe servico GPS",
+                "agentId": agent_id,
+                "scriptPath": "/apps/scripts/start_gps.sh",
+                "arguments": "--env qaa",
+                "timeoutSeconds": 90,
+            },
+            token=admin_token,
+        )
+        self.assertEqual(code, 201)
+        card_id = card["id"]
+
+        code, cards = self._req("GET", "/api/v1/script-cards", token=common_token)
+        self.assertEqual(code, 200)
+        self.assertEqual(len(cards), 1)
+        self.assertEqual(cards[0]["scriptPath"], "/apps/scripts/start_gps.sh")
+
+        code, card_upd = self._req(
+            "PUT",
+            "/api/v1/script-cards",
+            body={"id": card_id, "name": "Start GPS v2", "category": "RESTART"},
+            token=admin_token,
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(card_upd["category"], "RESTART")
+
+        code, _ = self._req("DELETE", "/api/v1/script-cards", body={"id": card_id}, token=admin_token)
+        self.assertEqual(code, 204)
+
         code, _ = self._req("DELETE", "/api/v1/tibco-templates", body={"id": tpl_id}, token=admin_token)
         self.assertEqual(code, 204)
 
