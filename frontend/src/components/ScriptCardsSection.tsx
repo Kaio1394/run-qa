@@ -4,6 +4,7 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  FolderSearch,
   Loader2,
   Pencil,
   Play,
@@ -87,6 +88,26 @@ function buildBashCommand(card: Pick<ScriptCardDto, 'scriptPath' | 'arguments'>)
   return `bash ${quotedPath}${args ? ` ${args}` : ''}`;
 }
 
+function inferCategoryFromPath(scriptPath: string): ScriptCardCategory {
+  const lower = scriptPath.toLowerCase();
+  const filename = lower.split('/').pop() || lower;
+  if (filename.includes('restart') || filename.includes('reinic')) return 'RESTART';
+  if (filename.includes('clean') || filename.includes('limp') || filename.includes('purge') || filename.includes('clear')) return 'CLEANUP';
+  if (filename.includes('stop') || filename.includes('parar') || filename.includes('kill') || filename.includes('shutdown')) return 'STOP';
+  if (filename.includes('start') || filename.includes('subir') || filename.includes('boot') || filename.includes('run')) return 'START';
+  return 'CUSTOM';
+}
+
+function suggestCardNameFromPath(scriptPath: string, includeParent: boolean): string {
+  const parts = scriptPath.replace(/\\/g, '/').split('/').filter(Boolean);
+  const file = (parts.pop() || scriptPath).replace(/\.sh$/i, '');
+  const parent = parts.pop();
+  if (includeParent && parent) {
+    return `${parent} — ${file}`.slice(0, 150);
+  }
+  return file.slice(0, 150);
+}
+
 interface ActiveRunModal {
   card: ScriptCardDto;
   agentName: string;
@@ -130,6 +151,19 @@ export function ScriptCardsSection() {
   const [copiedOutput, setCopiedOutput] = useState(false);
   const terminalRef = useRef<HTMLPreElement | null>(null);
   const runTokenRef = useRef(0);
+
+  // Discover .sh files in root folder modal
+  const [discoverOpen, setDiscoverOpen] = useState(false);
+  const [discoverAgentId, setDiscoverAgentId] = useState('');
+  const [discoverRootPath, setDiscoverRootPath] = useState('');
+  const [discoverRecursive, setDiscoverRecursive] = useState(true);
+  const [discoverLoading, setDiscoverLoading] = useState(false);
+  const [discoverError, setDiscoverError] = useState<string | null>(null);
+  const [discoveredPaths, setDiscoveredPaths] = useState<string[]>([]);
+  const [discoverHasSearched, setDiscoverHasSearched] = useState(false);
+  const [selectedDiscovered, setSelectedDiscovered] = useState<Record<string, boolean>>({});
+  const [importingDiscovered, setImportingDiscovered] = useState(false);
+  const [copiedDiscovered, setCopiedDiscovered] = useState(false);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -181,18 +215,160 @@ export function ScriptCardsSection() {
     });
   }, [cards, searchText, categoryFilter, agentById]);
 
-  const openCreateModal = () => {
+  const openCreateModal = (prefill?: { agentId?: string; scriptPath?: string; name?: string; category?: ScriptCardCategory }) => {
     setEditingCard(null);
-    setFormName('');
-    setFormCategory('START');
-    setFormAgentId(activeAgents[0]?.id ?? agents[0]?.id ?? '');
-    setFormScriptPath('');
+    setFormName(prefill?.name ?? '');
+    setFormCategory(prefill?.category ?? 'START');
+    setFormAgentId(prefill?.agentId ?? activeAgents[0]?.id ?? agents[0]?.id ?? '');
+    setFormScriptPath(prefill?.scriptPath ?? '');
     setFormArguments('');
     setFormWorkingDir('');
     setFormTimeout(120);
     setFormDescription('');
     setFormError(null);
     setFormOpen(true);
+  };
+
+  const openDiscoverModal = () => {
+    setDiscoverAgentId((prev) => prev || activeAgents[0]?.id || agents[0]?.id || '');
+    setDiscoverError(null);
+    setCopiedDiscovered(false);
+    setDiscoverOpen(true);
+  };
+
+  const handleDiscoverScripts = async (e: FormEvent) => {
+    e.preventDefault();
+    setDiscoverError(null);
+    setDiscoverHasSearched(false);
+    setDiscoveredPaths([]);
+    setSelectedDiscovered({});
+
+    const agent = agentById.get(discoverAgentId);
+    if (!agent) {
+      setDiscoverError('Selecione um Agente API no combobox.');
+      return;
+    }
+    if (!agent.active) {
+      setDiscoverError(`O Agente API "${agent.name}" está inativo.`);
+      return;
+    }
+    const cleanRoot = discoverRootPath.trim();
+    if (!cleanRoot) {
+      setDiscoverError('Informe a pasta raiz no servidor (ex.: /apps/scripts).');
+      return;
+    }
+
+    setDiscoverLoading(true);
+    try {
+      const agentBaseUrl = resolveAgentBaseUrl(agent);
+      const quotedRoot = `'${cleanRoot.replace(/'/g, "'\\''")}'`;
+      const depthFlag = discoverRecursive ? '' : '-maxdepth 1 ';
+      const cmd = `if [ ! -d ${quotedRoot} ]; then echo "__DIR_NOT_FOUND__"; exit 1; fi; find ${quotedRoot} ${depthFlag}-type f -name "*.sh" 2>/dev/null | sort`;
+
+      const accepted = await executeAgentScript(agentBaseUrl, {
+        script: cmd,
+        timeoutSeconds: 45,
+        shell: 'bash',
+      });
+
+      let finalDto = await getAgentScriptStatus(agentBaseUrl, accepted.executionId);
+      while (finalDto.status === 'QUEUED' || finalDto.status === 'RUNNING') {
+        await new Promise((resolve) => window.setTimeout(resolve, 400));
+        finalDto = await getAgentScriptStatus(agentBaseUrl, accepted.executionId);
+      }
+
+      const out = (finalDto.stdout || finalDto.combinedOutput || '').trim();
+      if (out.includes('__DIR_NOT_FOUND__')) {
+        setDiscoverError(`Pasta raiz não encontrada no servidor: ${cleanRoot}`);
+        return;
+      }
+      if (finalDto.status !== 'SUCCEEDED') {
+        setDiscoverError(
+          `Falha ao buscar arquivos .sh (${finalDto.status}): ${finalDto.stderr || finalDto.combinedOutput || 'erro desconhecido'}`
+        );
+        return;
+      }
+
+      const paths = out
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0 && line.toLowerCase().endsWith('.sh'));
+
+      setDiscoveredPaths(paths);
+      setDiscoverHasSearched(true);
+    } catch (err) {
+      setDiscoverError(err instanceof Error ? err.message : 'Erro ao buscar scripts .sh no agente.');
+    } finally {
+      setDiscoverLoading(false);
+    }
+  };
+
+  const handleBulkCreateDiscovered = async () => {
+    const chosen = discoveredPaths.filter((p) => selectedDiscovered[p]);
+    if (chosen.length === 0) return;
+
+    setImportingDiscovered(true);
+    setDiscoverError(null);
+
+    // Detect duplicate basenames so we include parent folder in card name when needed
+    const baseCounts = new Map<string, number>();
+    for (const p of chosen) {
+      const b = (p.split('/').pop() || p).toLowerCase();
+      baseCounts.set(b, (baseCounts.get(b) || 0) + 1);
+    }
+
+    const existingNames = new Set(cards.map((c) => c.name.toLowerCase()));
+    let createdCount = 0;
+    const skipped: string[] = [];
+
+    for (const p of chosen) {
+      const baseKey = (p.split('/').pop() || p).toLowerCase();
+      let candidateName = suggestCardNameFromPath(p, (baseCounts.get(baseKey) || 0) > 1);
+      if (existingNames.has(candidateName.toLowerCase())) {
+        candidateName = suggestCardNameFromPath(p, true);
+      }
+      let suffix = 2;
+      const baseCandidate = candidateName;
+      while (existingNames.has(candidateName.toLowerCase())) {
+        candidateName = `${baseCandidate} (${suffix++})`;
+      }
+
+      try {
+        await createScriptCard({
+          name: candidateName,
+          category: inferCategoryFromPath(p),
+          agentId: discoverAgentId,
+          scriptPath: p,
+          timeoutSeconds: 120,
+        });
+        existingNames.add(candidateName.toLowerCase());
+        createdCount++;
+      } catch {
+        skipped.push(p);
+      }
+    }
+
+    setImportingDiscovered(false);
+    setSelectedDiscovered({});
+    await loadData();
+    setSuccess(
+      `${createdCount} card(s) cadastrado(s) a partir da pasta "${discoverRootPath.trim()}".` +
+        (skipped.length > 0 ? ` Ignorados: ${skipped.length}.` : '')
+    );
+    if (skipped.length === 0) {
+      setDiscoverOpen(false);
+    }
+  };
+
+  const handleCopyDiscoveredPaths = async () => {
+    if (discoveredPaths.length === 0) return;
+    try {
+      await navigator.clipboard.writeText(discoveredPaths.join('\n'));
+      setCopiedDiscovered(true);
+      window.setTimeout(() => setCopiedDiscovered(false), 1800);
+    } catch {
+      // ignore
+    }
   };
 
   const openEditModal = (card: ScriptCardDto) => {
@@ -486,7 +662,7 @@ export function ScriptCardsSection() {
               Cadastre cards de execução rápida de scripts <code>.sh</code> (start, stop, cleanup, restart) vinculados aos seus Agentes API e acompanhe a saída em tempo real.
             </p>
           </div>
-          <div style={{ display: 'flex', gap: 8 }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <button
               type="button"
               className="sei-btn sei-btn-secondary sei-btn-sm"
@@ -496,7 +672,15 @@ export function ScriptCardsSection() {
               <RefreshCw size={14} />
               Atualizar
             </button>
-            <button type="button" className="sei-btn sei-btn-primary sei-btn-sm" onClick={openCreateModal}>
+            <button
+              type="button"
+              className="sei-btn sei-btn-secondary sei-btn-sm"
+              onClick={openDiscoverModal}
+            >
+              <FolderSearch size={14} />
+              Descobrir .sh em Pasta
+            </button>
+            <button type="button" className="sei-btn sei-btn-primary sei-btn-sm" onClick={() => openCreateModal()}>
               <Plus size={15} />
               Novo Card (.sh)
             </button>
@@ -583,7 +767,7 @@ export function ScriptCardsSection() {
               : 'Ajuste a busca ou a categoria selecionada.'}
           </div>
           {cards.length === 0 && (
-            <button type="button" className="sei-btn sei-btn-primary" onClick={openCreateModal}>
+            <button type="button" className="sei-btn sei-btn-primary" onClick={() => openCreateModal()}>
               <Plus size={15} />
               Cadastrar Primeiro Card
             </button>
@@ -741,6 +925,323 @@ export function ScriptCardsSection() {
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Modal Descobrir .sh em Pasta Raiz */}
+      {discoverOpen && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.5)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 1150,
+            padding: 16,
+          }}
+          onClick={() => !discoverLoading && !importingDiscovered && setDiscoverOpen(false)}
+        >
+          <div
+            className="sei-card"
+            style={{
+              width: '100%',
+              maxWidth: 760,
+              maxHeight: '88vh',
+              display: 'flex',
+              flexDirection: 'column',
+              margin: 0,
+              boxShadow: '0 20px 50px rgba(0,0,0,0.25)',
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="sei-card-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <h2 className="sei-card-title" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <FolderSearch size={17} />
+                Descobrir Scripts (.sh) em Pasta Raiz
+              </h2>
+              <button
+                type="button"
+                className="sei-btn sei-btn-secondary sei-btn-sm"
+                style={{ padding: '4px 8px' }}
+                onClick={() => setDiscoverOpen(false)}
+                disabled={discoverLoading || importingDiscovered}
+                aria-label="Fechar"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <form onSubmit={handleDiscoverScripts} style={{ display: 'grid', gap: 10 }}>
+              <div className="sei-form-grid">
+                <div className="sei-field">
+                  <label htmlFor="disc-agent">API Agente (Servidor)</label>
+                  <select
+                    id="disc-agent"
+                    className="sei-select"
+                    value={discoverAgentId}
+                    onChange={(e) => setDiscoverAgentId(e.target.value)}
+                    required
+                  >
+                    <option value="">Selecione um Agente API...</option>
+                    {agents.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.name} ({a.url}
+                        {a.port ? `:${a.port}` : ''}){a.active ? '' : ' [INATIVO]'}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="sei-field">
+                  <label htmlFor="disc-root">Pasta Raiz no Servidor</label>
+                  <input
+                    id="disc-root"
+                    className="sei-input"
+                    style={{ fontFamily: 'monospace', fontSize: 12.5 }}
+                    type="text"
+                    value={discoverRootPath}
+                    onChange={(e) => setDiscoverRootPath(e.target.value)}
+                    placeholder="Ex.: /apps/scripts ou /opt/services"
+                    required
+                  />
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={discoverRecursive}
+                    onChange={(e) => setDiscoverRecursive(e.target.checked)}
+                  />
+                  Buscar também em subpastas (recursivo)
+                </label>
+
+                <button
+                  type="submit"
+                  className="sei-btn sei-btn-primary sei-btn-sm"
+                  disabled={discoverLoading || importingDiscovered}
+                >
+                  {discoverLoading ? (
+                    <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                  ) : (
+                    <Search size={14} />
+                  )}
+                  {discoverLoading ? 'Buscando .sh...' : 'Buscar .sh'}
+                </button>
+              </div>
+            </form>
+
+            {discoverError && (
+              <div className="sei-alert sei-alert-error" style={{ marginTop: 12 }}>
+                {discoverError}
+              </div>
+            )}
+
+            {discoverHasSearched && (
+              <div style={{ marginTop: 14, display: 'flex', flexDirection: 'column', minHeight: 0, flex: 1 }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: 8,
+                    marginBottom: 8,
+                  }}
+                >
+                  <strong style={{ fontSize: 13, color: 'var(--navy)' }}>
+                    Arquivos .sh encontrados ({discoveredPaths.length})
+                  </strong>
+                  {discoveredPaths.length > 0 && (
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        className="sei-btn sei-btn-secondary sei-btn-sm"
+                        style={{ padding: '3px 8px', fontSize: 11.5 }}
+                        onClick={handleCopyDiscoveredPaths}
+                      >
+                        {copiedDiscovered ? <Check size={12} /> : <Copy size={12} />}
+                        {copiedDiscovered ? 'Copiado!' : 'Copiar Caminhos'}
+                      </button>
+                      <button
+                        type="button"
+                        className="sei-btn sei-btn-secondary sei-btn-sm"
+                        style={{ padding: '3px 8px', fontSize: 11.5 }}
+                        onClick={() => {
+                          const allSelected =
+                            discoveredPaths.length > 0 &&
+                            discoveredPaths.every((p) => selectedDiscovered[p]);
+                          if (allSelected) {
+                            setSelectedDiscovered({});
+                          } else {
+                            const next: Record<string, boolean> = {};
+                            for (const p of discoveredPaths) next[p] = true;
+                            setSelectedDiscovered(next);
+                          }
+                        }}
+                      >
+                        {discoveredPaths.every((p) => selectedDiscovered[p])
+                          ? 'Desmarcar Todos'
+                          : 'Selecionar Todos'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {discoveredPaths.length === 0 ? (
+                  <div
+                    style={{
+                      padding: 20,
+                      textAlign: 'center',
+                      fontSize: 13,
+                      color: 'var(--muted)',
+                      border: '1px solid var(--border)',
+                      borderRadius: 8,
+                      background: '#f8fafc',
+                    }}
+                  >
+                    Nenhum arquivo <code>.sh</code> encontrado em <code>{discoverRootPath}</code>.
+                  </div>
+                ) : (
+                  <div
+                    style={{
+                      overflowY: 'auto',
+                      maxHeight: '42vh',
+                      border: '1px solid var(--border)',
+                      borderRadius: 8,
+                      background: '#ffffff',
+                    }}
+                  >
+                    {discoveredPaths.map((p) => {
+                      const alreadyRegistered = cards.some(
+                        (c) => c.agentId === discoverAgentId && c.scriptPath.trim() === p
+                      );
+                      const inferredCat = inferCategoryFromPath(p);
+                      const meta = CATEGORY_META[inferredCat];
+
+                      return (
+                        <div
+                          key={p}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 10,
+                            padding: '8px 10px',
+                            borderBottom: '1px solid #f1f5f9',
+                            background: selectedDiscovered[p] ? '#eff6ff' : 'transparent',
+                          }}
+                        >
+                          <label
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 8,
+                              minWidth: 0,
+                              flex: 1,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={Boolean(selectedDiscovered[p])}
+                              onChange={(e) =>
+                                setSelectedDiscovered((prev) => ({ ...prev, [p]: e.target.checked }))
+                              }
+                            />
+                            <span
+                              style={{
+                                fontSize: 10,
+                                fontWeight: 700,
+                                padding: '1px 6px',
+                                borderRadius: 4,
+                                background: meta.bg,
+                                color: meta.color,
+                                flexShrink: 0,
+                              }}
+                            >
+                              {meta.label}
+                            </span>
+                            <code
+                              style={{
+                                fontSize: 12,
+                                color: '#0f172a',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                              title={p}
+                            >
+                              {p}
+                            </code>
+                            {alreadyRegistered && (
+                              <span
+                                style={{
+                                  fontSize: 10.5,
+                                  fontWeight: 600,
+                                  color: '#15803d',
+                                  background: '#dcfce7',
+                                  padding: '1px 6px',
+                                  borderRadius: 999,
+                                  flexShrink: 0,
+                                }}
+                              >
+                                Já cadastrado
+                              </span>
+                            )}
+                          </label>
+
+                          <button
+                            type="button"
+                            className="sei-btn sei-btn-secondary sei-btn-sm"
+                            style={{ padding: '3px 8px', fontSize: 11.5, flexShrink: 0 }}
+                            onClick={() => {
+                              setDiscoverOpen(false);
+                              openCreateModal({
+                                agentId: discoverAgentId,
+                                scriptPath: p,
+                                name: suggestCardNameFromPath(p, false),
+                                category: inferredCat,
+                              });
+                            }}
+                          >
+                            <Plus size={12} />
+                            Criar Card
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {discoveredPaths.some((p) => selectedDiscovered[p]) && (
+                  <div
+                    style={{
+                      marginTop: 12,
+                      display: 'flex',
+                      justifyContent: 'flex-end',
+                      gap: 8,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      className="sei-btn sei-btn-primary sei-btn-sm"
+                      disabled={importingDiscovered}
+                      onClick={handleBulkCreateDiscovered}
+                    >
+                      <Plus size={14} />
+                      {importingDiscovered
+                        ? 'Cadastrando...'
+                        : `Cadastrar Selecionados (${discoveredPaths.filter((p) => selectedDiscovered[p]).length})`}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
