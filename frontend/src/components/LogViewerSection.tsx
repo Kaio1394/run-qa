@@ -181,7 +181,8 @@ export function LogViewerSection() {
   const [hasListed, setHasListed] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
 
-  // Right panel mode: Viewer / Tail vs Server-side Grep
+  // Modal window open state (Viewer / Tail or Server-side Grep)
+  const [modalOpen, setModalOpen] = useState(false);
   const [rightTab, setRightTab] = useState<'viewer' | 'grep'>('viewer');
 
   // Server-side Grep state
@@ -232,6 +233,18 @@ export function LogViewerSection() {
   useEffect(() => {
     fileMetaRef.current = fileMeta;
   }, [fileMeta]);
+
+  useEffect(() => {
+    if (!modalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setLiveTail(false);
+        setModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [modalOpen]);
 
   useEffect(() => {
     getAgentApis()
@@ -527,6 +540,8 @@ export function LogViewerSection() {
     if (!p) return;
     const name = p.split('/').pop() || p;
     setLiveTail(false);
+    setRightTab('viewer');
+    setModalOpen(true);
     loadLogInitial({ path: p, name, size: 0, mtime: 0 });
   };
 
@@ -1025,299 +1040,367 @@ export function LogViewerSection() {
         )}
       </section>
 
-      {/* Split Layout: Lista de Arquivos (Esquerda) + Terminal de Log (Direita) */}
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'minmax(260px, 320px) 1fr',
-          gap: 14,
-          alignItems: 'stretch',
-        }}
-      >
-        {/* Painel Esquerdo: Lista de Arquivos da Pasta */}
-        <section
-          className="sei-card"
-          style={{
-            margin: 0,
-            padding: 12,
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 10,
-            maxHeight: '72vh',
-          }}
+      {/* Lista Ampla de Arquivos de Log (100% da largura) */}
+      <section className="sei-card" style={{ margin: 0 }}>
+        <div
+          className="sei-card-header"
+          style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}
         >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-            <strong style={{ fontSize: 13, color: 'var(--navy)' }}>
-              Arquivos ({filteredFiles.length})
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            <h2 className="sei-card-title" style={{ margin: 0 }}>
+              Arquivos de Log ({filteredFiles.length})
               {checkedCount > 0 ? ` • ${checkedCount} marcado(s)` : ''}
-            </strong>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-              {filteredFiles.length > 0 && (
-                <button
-                  type="button"
-                  className="sei-btn sei-btn-secondary sei-btn-sm"
-                  style={{ padding: '2px 6px', fontSize: 10.5 }}
-                  onClick={() => {
-                    const allChecked = filteredFiles.every((f) => checkedPaths[f.path]);
-                    if (allChecked) {
-                      setCheckedPaths({});
-                    } else {
-                      const next: Record<string, boolean> = { ...checkedPaths };
-                      for (const f of filteredFiles) next[f.path] = true;
-                      setCheckedPaths(next);
-                    }
-                  }}
-                  title="Marcar ou desmarcar arquivos para busca Grep"
-                >
-                  {filteredFiles.every((f) => checkedPaths[f.path]) ? 'Desmarcar' : 'Marcar todos'}
-                </button>
-              )}
-              {hasListed && (
-                <button
-                  type="button"
-                  className="sei-btn sei-btn-secondary sei-btn-sm"
-                  style={{ padding: '2px 7px', fontSize: 11 }}
-                  onClick={() => handleListFolder()}
-                  disabled={listingLoading}
-                  title="Atualizar lista de arquivos"
-                >
-                  <RefreshCw size={11} />
-                </button>
-              )}
-            </div>
-          </div>
-
-          <div style={{ position: 'relative' }}>
-            <Search
-              size={13}
-              style={{
-                position: 'absolute',
-                left: 9,
-                top: '50%',
-                transform: 'translateY(-50%)',
-                color: '#64748b',
-                pointerEvents: 'none',
-              }}
-            />
-            <input
-              className="sei-input"
-              style={{ paddingLeft: 28, fontSize: 12 }}
-              type="text"
-              value={fileSearch}
-              onChange={(e) => setFileSearch(e.target.value)}
-              placeholder="Filtrar arquivos..."
-            />
-          </div>
-
-          <div
-            style={{
-              flex: 1,
-              overflowY: 'auto',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 4,
-              minHeight: 220,
-            }}
-          >
-            {listingLoading ? (
-              <div style={{ textAlign: 'center', color: 'var(--muted)', fontSize: 12.5, padding: 24 }}>
-                Buscando arquivos...
-              </div>
-            ) : !hasListed ? (
-              <div style={{ textAlign: 'center', color: 'var(--muted)', fontSize: 12, padding: 20, lineHeight: 1.5 }}>
-                Informe a pasta de logs acima e clique em <strong>Listar Logs</strong> para ver os arquivos disponíveis.
-              </div>
-            ) : filteredFiles.length === 0 ? (
-              <div style={{ textAlign: 'center', color: 'var(--muted)', fontSize: 12, padding: 20 }}>
-                Nenhum arquivo de log encontrado.
-              </div>
-            ) : (
-              filteredFiles.map((file) => {
-                const isSelected = selectedFile?.path === file.path;
-                const isChecked = Boolean(checkedPaths[file.path]);
-                return (
-                  <div
-                    key={file.path}
-                    onClick={() => {
-                      setLiveTail(false);
-                      setRightTab('viewer');
-                      loadLogInitial(file);
-                    }}
-                    style={{
-                      width: '100%',
-                      textAlign: 'left',
-                      border: `1px solid ${isSelected ? '#2563eb' : isChecked ? '#93c5fd' : '#e2e8f0'}`,
-                      background: isSelected ? '#eff6ff' : isChecked ? '#f8fafc' : '#ffffff',
-                      borderRadius: 6,
-                      padding: '7px 8px',
-                      cursor: 'pointer',
-                      display: 'flex',
-                      alignItems: 'flex-start',
-                      gap: 7,
-                    }}
-                    title={file.path}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={isChecked}
-                      onClick={(e) => e.stopPropagation()}
-                      onChange={(e) =>
-                        setCheckedPaths((prev) => ({ ...prev, [file.path]: e.target.checked }))
-                      }
-                      style={{ marginTop: 2, flexShrink: 0, cursor: 'pointer' }}
-                      aria-label={`Marcar ${file.name} para busca Grep`}
-                    />
-                    <div style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column', gap: 3 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
-                        <FileText size={13} color={isSelected ? '#1d4ed8' : '#64748b'} style={{ flexShrink: 0 }} />
-                        <span
-                          style={{
-                            fontFamily: 'monospace',
-                            fontSize: 12,
-                            fontWeight: 700,
-                            color: isSelected ? '#1e3a8a' : '#0f172a',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          {file.name}
-                        </span>
-                      </div>
-                      <div
-                        style={{
-                          display: 'flex',
-                          justifyContent: 'space-between',
-                          fontSize: 10.5,
-                          color: '#64748b',
-                        }}
-                      >
-                        <span>{formatBytes(file.size)}</span>
-                        <span>
-                          {file.mtime
-                            ? new Date(file.mtime * 1000).toLocaleString('pt-BR', {
-                                day: '2-digit',
-                                month: '2-digit',
-                                hour: '2-digit',
-                                minute: '2-digit',
-                              })
-                            : '—'}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })
+            </h2>
+            {hasListed && (
+              <button
+                type="button"
+                className="sei-btn sei-btn-secondary sei-btn-sm"
+                onClick={() => handleListFolder()}
+                disabled={listingLoading}
+                title="Atualizar lista de arquivos"
+              >
+                <RefreshCw size={13} />
+                Atualizar
+              </button>
             )}
           </div>
 
-          {/* Atalho abrir arquivo direto */}
-          <form
-            onSubmit={handleOpenDirectFile}
-            style={{
-              borderTop: '1px solid var(--border)',
-              paddingTop: 8,
-              display: 'flex',
-              gap: 6,
-            }}
-          >
-            <input
-              className="sei-input"
-              style={{ fontFamily: 'monospace', fontSize: 11.5, flex: 1 }}
-              type="text"
-              value={directFilePath}
-              onChange={(e) => setDirectFilePath(e.target.value)}
-              placeholder="Ou abra caminho direto..."
-            />
-            <button
-              type="submit"
-              className="sei-btn sei-btn-secondary sei-btn-sm"
-              disabled={!selectedAgentId || !directFilePath.trim()}
-            >
-              Abrir
-            </button>
-          </form>
-        </section>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ position: 'relative', minWidth: 210 }}>
+              <Search
+                size={13}
+                style={{
+                  position: 'absolute',
+                  left: 9,
+                  top: '50%',
+                  transform: 'translateY(-50%)',
+                  color: '#64748b',
+                  pointerEvents: 'none',
+                }}
+              />
+              <input
+                className="sei-input"
+                style={{ paddingLeft: 28, fontSize: 12 }}
+                type="text"
+                value={fileSearch}
+                onChange={(e) => setFileSearch(e.target.value)}
+                placeholder="Filtrar arquivos..."
+              />
+            </div>
 
-        {/* Painel Direito: Terminal de Visualização / Busca Grep */}
-        <section
-          className="sei-card"
-          style={{
-            margin: 0,
-            padding: 0,
-            display: 'flex',
-            flexDirection: 'column',
-            overflow: 'hidden',
-            height: '72vh',
-            background: '#0f172a',
-            border: '1px solid #334155',
-          }}
-        >
-          {/* Abas do Painel Direito */}
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              padding: '8px 14px',
-              background: '#00264d',
-              borderBottom: '1px solid #1e3a5f',
-            }}
-          >
             <button
               type="button"
-              onClick={() => setRightTab('viewer')}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 6,
-                padding: '5px 12px',
-                borderRadius: 6,
-                border: 'none',
-                cursor: 'pointer',
-                fontSize: 12.5,
-                fontWeight: 700,
-                background: rightTab === 'viewer' ? '#ffffff' : 'rgba(255,255,255,0.1)',
-                color: rightTab === 'viewer' ? '#003366' : '#e2e8f0',
+              className="sei-btn sei-btn-primary sei-btn-sm"
+              disabled={!selectedAgentId}
+              onClick={() => {
+                setLiveTail(false);
+                if (checkedCount > 0) setGrepScope('checked');
+                else if (folderPath.trim()) setGrepScope('folder');
+                setRightTab('grep');
+                setModalOpen(true);
               }}
             >
-              <ScrollText size={14} />
-              Visualizar / Tail
-            </button>
-            <button
-              type="button"
-              onClick={() => setRightTab('grep')}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 6,
-                padding: '5px 12px',
-                borderRadius: 6,
-                border: 'none',
-                cursor: 'pointer',
-                fontSize: 12.5,
-                fontWeight: 700,
-                background: rightTab === 'grep' ? '#ffffff' : 'rgba(255,255,255,0.1)',
-                color: rightTab === 'grep' ? '#003366' : '#e2e8f0',
-              }}
-            >
-              <Search size={14} />
-              Busca (Grep)
-              {grepHasRun && (
-                <span
-                  style={{
-                    fontSize: 10.5,
-                    padding: '1px 6px',
-                    borderRadius: 999,
-                    background: rightTab === 'grep' ? '#dbeafe' : 'rgba(56, 189, 248, 0.25)',
-                    color: rightTab === 'grep' ? '#1e40af' : '#bae6fd',
-                  }}
-                >
-                  {totalGrepMatches}
-                </span>
-              )}
+              <Search size={13} />
+              Busca Avançada (Grep){checkedCount > 0 ? ` (${checkedCount})` : ''}
             </button>
           </div>
+        </div>
+
+        {/* Atalho abrir arquivo direto */}
+        <form
+          onSubmit={handleOpenDirectFile}
+          style={{
+            display: 'flex',
+            gap: 8,
+            marginBottom: 12,
+            alignItems: 'center',
+          }}
+        >
+          <input
+            className="sei-input"
+            style={{ fontFamily: 'monospace', fontSize: 12, flex: 1 }}
+            type="text"
+            value={directFilePath}
+            onChange={(e) => setDirectFilePath(e.target.value)}
+            placeholder="Ou informe o caminho direto de um arquivo de log (ex.: /apps/logs/sp-engine.log) e clique em Abrir..."
+          />
+          <button
+            type="submit"
+            className="sei-btn sei-btn-secondary sei-btn-sm"
+            disabled={!selectedAgentId || !directFilePath.trim()}
+          >
+            <ScrollText size={13} />
+            Abrir Arquivo
+          </button>
+        </form>
+
+        <div className="sei-table-wrap">
+          <table className="sei-table">
+            <thead>
+              <tr>
+                <th style={{ width: 34, textAlign: 'center' }}>
+                  <input
+                    type="checkbox"
+                    checked={filteredFiles.length > 0 && filteredFiles.every((f) => checkedPaths[f.path])}
+                    onChange={() => {
+                      const allChecked =
+                        filteredFiles.length > 0 && filteredFiles.every((f) => checkedPaths[f.path]);
+                      if (allChecked) {
+                        setCheckedPaths({});
+                      } else {
+                        const next: Record<string, boolean> = { ...checkedPaths };
+                        for (const f of filteredFiles) next[f.path] = true;
+                        setCheckedPaths(next);
+                      }
+                    }}
+                    aria-label="Marcar todos os arquivos para busca Grep"
+                  />
+                </th>
+                <th>Arquivo</th>
+                <th>Caminho Completo</th>
+                <th style={{ width: 110 }}>Tamanho</th>
+                <th style={{ width: 155 }}>Modificado em</th>
+                <th style={{ width: 195, textAlign: 'right' }}>Ações</th>
+              </tr>
+            </thead>
+            <tbody>
+              {listingLoading ? (
+                <tr>
+                  <td colSpan={6} style={{ textAlign: 'center', color: 'var(--muted)', padding: 24 }}>
+                    Buscando arquivos de log no servidor...
+                  </td>
+                </tr>
+              ) : !hasListed ? (
+                <tr>
+                  <td colSpan={6} style={{ textAlign: 'center', color: 'var(--muted)', padding: 28 }}>
+                    Informe a pasta de logs acima e clique em <strong>Listar Logs</strong> para ver os arquivos disponíveis.
+                  </td>
+                </tr>
+              ) : filteredFiles.length === 0 ? (
+                <tr>
+                  <td colSpan={6} style={{ textAlign: 'center', color: 'var(--muted)', padding: 24 }}>
+                    Nenhum arquivo de log encontrado.
+                  </td>
+                </tr>
+              ) : (
+                filteredFiles.map((file) => {
+                  const isChecked = Boolean(checkedPaths[file.path]);
+                  return (
+                    <tr
+                      key={file.path}
+                      style={{
+                        cursor: 'pointer',
+                        background: isChecked ? '#eff6ff' : undefined,
+                      }}
+                      onClick={() => {
+                        setLiveTail(false);
+                        setRightTab('viewer');
+                        setModalOpen(true);
+                        loadLogInitial(file);
+                      }}
+                    >
+                      <td
+                        style={{ textAlign: 'center' }}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={(e) =>
+                            setCheckedPaths((prev) => ({ ...prev, [file.path]: e.target.checked }))
+                          }
+                          aria-label={`Marcar ${file.name} para busca Grep`}
+                        />
+                      </td>
+                      <td style={{ fontFamily: 'monospace', fontWeight: 700, color: 'var(--navy)' }}>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <FileText size={14} color="#2563eb" style={{ flexShrink: 0 }} />
+                          {file.name}
+                        </span>
+                      </td>
+                      <td
+                        style={{
+                          fontFamily: 'monospace',
+                          fontSize: 12,
+                          color: '#475569',
+                          maxWidth: 420,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                        title={file.path}
+                      >
+                        {file.path}
+                      </td>
+                      <td style={{ fontSize: 12.5, color: '#334155', fontWeight: 600 }}>
+                        {formatBytes(file.size)}
+                      </td>
+                      <td style={{ fontSize: 12, color: 'var(--muted)' }}>
+                        {file.mtime
+                          ? new Date(file.mtime * 1000).toLocaleString('pt-BR')
+                          : '—'}
+                      </td>
+                      <td
+                        style={{ textAlign: 'right' }}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div style={{ display: 'inline-flex', gap: 6 }}>
+                          <button
+                            type="button"
+                            className="sei-btn sei-btn-primary sei-btn-sm"
+                            style={{ padding: '4px 10px', fontSize: 12 }}
+                            onClick={() => {
+                              setLiveTail(false);
+                              setRightTab('viewer');
+                              setModalOpen(true);
+                              loadLogInitial(file);
+                            }}
+                          >
+                            <ScrollText size={13} />
+                            Abrir
+                          </button>
+                          <button
+                            type="button"
+                            className="sei-btn sei-btn-secondary sei-btn-sm"
+                            style={{ padding: '4px 8px', fontSize: 12 }}
+                            title="Buscar (Grep) neste arquivo"
+                            onClick={() => {
+                              setLiveTail(false);
+                              setSelectedFile(file);
+                              setGrepScope('current');
+                              setRightTab('grep');
+                              setModalOpen(true);
+                            }}
+                          >
+                            <Search size={13} />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* Janela Ampla (Quase Tela Cheia) de Visualização de Log / Busca Grep */}
+      {modalOpen && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.72)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 1400,
+            padding: 14,
+          }}
+          onClick={() => {
+            setLiveTail(false);
+            setModalOpen(false);
+          }}
+        >
+          <section
+            style={{
+              width: '96vw',
+              maxWidth: 1680,
+              height: '92vh',
+              margin: 0,
+              padding: 0,
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden',
+              background: '#0f172a',
+              borderRadius: 10,
+              border: '1px solid #334155',
+              boxShadow: '0 25px 70px rgba(0,0,0,0.55)',
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Abas da Janela + Botão Fechar */}
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                padding: '8px 14px',
+                background: '#00264d',
+                borderBottom: '1px solid #1e3a5f',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <button
+                  type="button"
+                  onClick={() => setRightTab('viewer')}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    padding: '5px 12px',
+                    borderRadius: 6,
+                    border: 'none',
+                    cursor: 'pointer',
+                    fontSize: 12.5,
+                    fontWeight: 700,
+                    background: rightTab === 'viewer' ? '#ffffff' : 'rgba(255,255,255,0.1)',
+                    color: rightTab === 'viewer' ? '#003366' : '#e2e8f0',
+                  }}
+                >
+                  <ScrollText size={14} />
+                  Visualizar / Tail
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRightTab('grep')}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    padding: '5px 12px',
+                    borderRadius: 6,
+                    border: 'none',
+                    cursor: 'pointer',
+                    fontSize: 12.5,
+                    fontWeight: 700,
+                    background: rightTab === 'grep' ? '#ffffff' : 'rgba(255,255,255,0.1)',
+                    color: rightTab === 'grep' ? '#003366' : '#e2e8f0',
+                  }}
+                >
+                  <Search size={14} />
+                  Busca (Grep)
+                  {grepHasRun && (
+                    <span
+                      style={{
+                        fontSize: 10.5,
+                        padding: '1px 6px',
+                        borderRadius: 999,
+                        background: rightTab === 'grep' ? '#dbeafe' : 'rgba(56, 189, 248, 0.25)',
+                        color: rightTab === 'grep' ? '#1e40af' : '#bae6fd',
+                      }}
+                    >
+                      {totalGrepMatches}
+                    </span>
+                  )}
+                </button>
+              </div>
+
+              <button
+                type="button"
+                className="sei-btn sei-btn-ghost-light sei-btn-sm"
+                onClick={() => {
+                  setLiveTail(false);
+                  setModalOpen(false);
+                }}
+                title="Fechar janela (Esc)"
+              >
+                <X size={15} />
+                Fechar
+              </button>
+            </div>
 
           {rightTab === 'grep' ? (
             <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
@@ -2091,8 +2174,9 @@ export function LogViewerSection() {
           </div>
             </>
           )}
-        </section>
-      </div>
+          </section>
+        </div>
+      )}
     </>
   );
 }
