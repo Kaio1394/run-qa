@@ -49,6 +49,53 @@ interface FileMeta {
   mtime: number;
 }
 
+interface GrepLineMatch {
+  lineNumber: string;
+  text: string;
+  isContext: boolean;
+}
+
+interface GrepFileGroup {
+  filePath: string;
+  matches: GrepLineMatch[];
+}
+
+function wildcardToEre(pattern: string): string {
+  return pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+}
+
+function renderGrepHighlightedText(
+  text: string,
+  regexStr: string,
+  ignoreCase: boolean
+) {
+  if (!regexStr) return text;
+  try {
+    const re = new RegExp(`(${regexStr})`, ignoreCase ? 'gi' : 'g');
+    const parts = text.split(re);
+    if (parts.length <= 1) return text;
+    return parts.map((part, idx) =>
+      idx % 2 === 1 ? (
+        <mark
+          key={idx}
+          style={{
+            background: 'rgba(250, 204, 21, 0.35)',
+            color: '#fef08a',
+            borderRadius: 2,
+            padding: '0 2px',
+          }}
+        >
+          {part}
+        </mark>
+      ) : (
+        <span key={idx}>{part}</span>
+      )
+    );
+  } catch {
+    return text;
+  }
+}
+
 const FAVORITES_KEY = 'run_qa_log_viewer_favorites_v1';
 const MAX_BUFFER_LINES = 8000;
 
@@ -129,9 +176,30 @@ export function LogViewerSection() {
   // Folder file listing
   const [files, setFiles] = useState<LogFileEntry[]>([]);
   const [fileSearch, setFileSearch] = useState('');
+  const [checkedPaths, setCheckedPaths] = useState<Record<string, boolean>>({});
   const [listingLoading, setListingLoading] = useState(false);
   const [hasListed, setHasListed] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
+
+  // Right panel mode: Viewer / Tail vs Server-side Grep
+  const [rightTab, setRightTab] = useState<'viewer' | 'grep'>('viewer');
+
+  // Server-side Grep state
+  const [grepPattern, setGrepPattern] = useState('');
+  const [grepMode, setGrepMode] = useState<'wildcard' | 'regex'>('wildcard');
+  const [grepScope, setGrepScope] = useState<'folder' | 'checked' | 'current'>('folder');
+  const [grepFileGlob, setGrepFileGlob] = useState('');
+  const [grepIgnoreCase, setGrepIgnoreCase] = useState(true);
+  const [grepIncludeGz, setGrepIncludeGz] = useState(true);
+  const [grepContextLines, setGrepContextLines] = useState(0);
+  const [grepMaxResults, setGrepMaxResults] = useState(500);
+  const [grepLoading, setGrepLoading] = useState(false);
+  const [grepError, setGrepError] = useState<string | null>(null);
+  const [grepResults, setGrepResults] = useState<GrepFileGroup[]>([]);
+  const [grepHasRun, setGrepHasRun] = useState(false);
+  const [grepTruncated, setGrepTruncated] = useState(false);
+  const [grepLastRegex, setGrepLastRegex] = useState('');
+  const [grepCopied, setGrepCopied] = useState(false);
 
   // Selected log file & content
   const [selectedFile, setSelectedFile] = useState<LogFileEntry | null>(null);
@@ -528,6 +596,226 @@ export function LogViewerSection() {
     }
   };
 
+  const checkedCount = useMemo(
+    () => files.filter((f) => checkedPaths[f.path]).length,
+    [files, checkedPaths]
+  );
+
+  const totalGrepMatches = useMemo(
+    () =>
+      grepResults.reduce(
+        (acc, grp) => acc + grp.matches.filter((m) => !m.isContext).length,
+        0
+      ),
+    [grepResults]
+  );
+
+  const handleRunServerGrep = async (e: FormEvent) => {
+    e.preventDefault();
+    setGrepError(null);
+    setGrepTruncated(false);
+
+    if (!activeAgent) {
+      setGrepError('Selecione um Agente API no topo da tela.');
+      return;
+    }
+    if (!activeAgent.active) {
+      setGrepError(`O Agente API "${activeAgent.name}" está inativo.`);
+      return;
+    }
+
+    const rawPat = grepPattern.trim();
+    if (!rawPat) {
+      setGrepError('Informe o texto ou padrão para pesquisar (ex.: Esse é o log [*]).');
+      return;
+    }
+
+    const effectiveRegex = grepMode === 'wildcard' ? wildcardToEre(rawPat) : rawPat;
+    if (grepMode === 'regex') {
+      try {
+        new RegExp(effectiveRegex);
+      } catch (rxErr) {
+        setGrepError(
+          `Expressão regular inválida: ${rxErr instanceof Error ? rxErr.message : 'verifique a sintaxe'}`
+        );
+        return;
+      }
+    }
+
+    const targetFiles: string[] = [];
+    if (grepScope === 'current') {
+      if (!selectedFile) {
+        setGrepError('Selecione um arquivo de log na lista à esquerda ou mude o escopo para "Toda a pasta".');
+        return;
+      }
+      targetFiles.push(selectedFile.path);
+    } else if (grepScope === 'checked') {
+      for (const f of files) {
+        if (checkedPaths[f.path]) targetFiles.push(f.path);
+      }
+      if (targetFiles.length === 0) {
+        setGrepError('Marque pelo menos um arquivo na lista lateral esquerda.');
+        return;
+      }
+    } else {
+      if (!folderPath.trim()) {
+        setGrepError('Informe a Pasta de Logs no topo da tela para buscar em toda a pasta.');
+        return;
+      }
+    }
+
+    setGrepLoading(true);
+    setGrepResults([]);
+    setGrepHasRun(false);
+    setGrepLastRegex(effectiveRegex);
+
+    try {
+      const baseUrl = resolveAgentBaseUrl(activeAgent);
+      const qPat = shellQuote(effectiveRegex);
+      const flags = `${grepIgnoreCase ? '-i ' : ''}${grepContextLines > 0 ? `-C ${grepContextLines} ` : ''}-n -E`;
+      const limit = Math.max(50, Math.min(2000, grepMaxResults));
+
+      let fileProducer: string;
+      if (grepScope === 'folder') {
+        const qDir = shellQuote(folderPath.trim());
+        const depthArg = recursive ? '-maxdepth 3' : '-maxdepth 1';
+        const glob = grepFileGlob.trim();
+        const nameFilter = glob
+          ? `-name ${shellQuote(glob)}`
+          : showAllFiles
+            ? ''
+            : grepIncludeGz
+              ? '\\( -name "*.log" -o -name "*.log.*" -o -name "*.out" -o -name "*.err" -o -name "*.txt" -o -name "*.gz" \\)'
+              : '\\( -name "*.log" -o -name "*.log.*" -o -name "*.out" -o -name "*.err" -o -name "*.txt" \\)';
+        fileProducer = `if [ ! -d ${qDir} ]; then echo "__DIR_NOT_FOUND__"; exit 1; fi; find ${qDir} ${depthArg} -type f ${nameFilter} 2>/dev/null | sort`;
+      } else {
+        const quotedList = targetFiles.map((p) => shellQuote(p)).join(' ');
+        fileProducer = `printf '%s\\n' ${quotedList}`;
+      }
+
+      const cmd = [
+        `PAT=${qPat}`,
+        `TOTAL=0`,
+        `LIMIT=${limit}`,
+        `while IFS= read -r f; do`,
+        `  [ -f "$f" ] || continue`,
+        `  case "$f" in`,
+        `    *.gz)`,
+        grepIncludeGz
+          ? `      OUT=$(zgrep ${flags} -- "$PAT" "$f" 2>/dev/null | head -n $((LIMIT - TOTAL + 1)))`
+          : `      continue`,
+        `      ;;`,
+        `    *)`,
+        `      OUT=$(grep ${flags} -- "$PAT" "$f" 2>/dev/null | head -n $((LIMIT - TOTAL + 1)))`,
+        `      ;;`,
+        `  esac`,
+        `  if [ -n "$OUT" ]; then`,
+        `    echo "__GREP_FILE__:$f"`,
+        `    printf '%s\\n' "$OUT"`,
+        `    CNT=$(printf '%s\\n' "$OUT" | wc -l)`,
+        `    TOTAL=$((TOTAL + CNT))`,
+        `    if [ "$TOTAL" -ge "$LIMIT" ]; then`,
+        `      echo "__GREP_LIMIT_REACHED__"`,
+        `      break`,
+        `    fi`,
+        `  fi`,
+        `done < <(${fileProducer})`,
+      ].join('\n');
+
+      const res = await runQuickAgentCommand(baseUrl, cmd, 45);
+      if (res.combined.includes('__DIR_NOT_FOUND__')) {
+        setGrepError(`Pasta não encontrada no servidor: ${folderPath.trim()}`);
+        return;
+      }
+      if (!res.ok && !res.stdout) {
+        setGrepError(`Falha ao executar grep (${res.status}): ${res.stderr || res.combined}`);
+        return;
+      }
+
+      const groups: GrepFileGroup[] = [];
+      let currentGroup: GrepFileGroup | null = null;
+      let hitLimit = false;
+
+      for (const rawLine of res.stdout.split(/\r?\n/)) {
+        if (rawLine === '__GREP_LIMIT_REACHED__') {
+          hitLimit = true;
+          continue;
+        }
+        if (rawLine.startsWith('__GREP_FILE__:')) {
+          const fPath = rawLine.slice('__GREP_FILE__:'.length).trim();
+          currentGroup = { filePath: fPath, matches: [] };
+          groups.push(currentGroup);
+          continue;
+        }
+        if (!currentGroup || !rawLine) continue;
+        if (rawLine === '--') {
+          currentGroup.matches.push({ lineNumber: '—', text: '---', isContext: true });
+          continue;
+        }
+        const matchColon = rawLine.match(/^(\d+):(.*)$/);
+        if (matchColon) {
+          currentGroup.matches.push({
+            lineNumber: matchColon[1],
+            text: matchColon[2],
+            isContext: false,
+          });
+          continue;
+        }
+        const matchDash = rawLine.match(/^(\d+)-(.*)$/);
+        if (matchDash) {
+          currentGroup.matches.push({
+            lineNumber: matchDash[1],
+            text: matchDash[2],
+            isContext: true,
+          });
+          continue;
+        }
+        currentGroup.matches.push({
+          lineNumber: '',
+          text: rawLine,
+          isContext: false,
+        });
+      }
+
+      setGrepResults(groups);
+      setGrepTruncated(hitLimit);
+      setGrepHasRun(true);
+    } catch (err) {
+      setGrepError(err instanceof Error ? err.message : 'Erro ao executar grep no agente.');
+    } finally {
+      setGrepLoading(false);
+    }
+  };
+
+  const formatGrepResultsAsText = () => {
+    const out: string[] = [];
+    for (const grp of grepResults) {
+      out.push(`=== ${grp.filePath} ===`);
+      for (const m of grp.matches) {
+        out.push(m.lineNumber ? `L.${m.lineNumber}: ${m.text}` : m.text);
+      }
+      out.push('');
+    }
+    return out.join('\n');
+  };
+
+  const handleCopyGrepResults = async () => {
+    if (grepResults.length === 0) return;
+    try {
+      await navigator.clipboard.writeText(formatGrepResultsAsText());
+      setGrepCopied(true);
+      window.setTimeout(() => setGrepCopied(false), 1800);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleDownloadGrepResults = () => {
+    if (grepResults.length === 0) return;
+    const dateStr = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+    triggerTextDownload(`grep-result-${dateStr}.txt`, formatGrepResultsAsText());
+  };
+
   const isCurrentFavorite = favorites.some(
     (f) => f.agentId === selectedAgentId && f.folderPath.trim() === folderPath.trim()
   );
@@ -758,22 +1046,45 @@ export function LogViewerSection() {
             maxHeight: '72vh',
           }}
         >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
             <strong style={{ fontSize: 13, color: 'var(--navy)' }}>
               Arquivos ({filteredFiles.length})
+              {checkedCount > 0 ? ` • ${checkedCount} marcado(s)` : ''}
             </strong>
-            {hasListed && (
-              <button
-                type="button"
-                className="sei-btn sei-btn-secondary sei-btn-sm"
-                style={{ padding: '2px 7px', fontSize: 11 }}
-                onClick={() => handleListFolder()}
-                disabled={listingLoading}
-                title="Atualizar lista de arquivos"
-              >
-                <RefreshCw size={11} />
-              </button>
-            )}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+              {filteredFiles.length > 0 && (
+                <button
+                  type="button"
+                  className="sei-btn sei-btn-secondary sei-btn-sm"
+                  style={{ padding: '2px 6px', fontSize: 10.5 }}
+                  onClick={() => {
+                    const allChecked = filteredFiles.every((f) => checkedPaths[f.path]);
+                    if (allChecked) {
+                      setCheckedPaths({});
+                    } else {
+                      const next: Record<string, boolean> = { ...checkedPaths };
+                      for (const f of filteredFiles) next[f.path] = true;
+                      setCheckedPaths(next);
+                    }
+                  }}
+                  title="Marcar ou desmarcar arquivos para busca Grep"
+                >
+                  {filteredFiles.every((f) => checkedPaths[f.path]) ? 'Desmarcar' : 'Marcar todos'}
+                </button>
+              )}
+              {hasListed && (
+                <button
+                  type="button"
+                  className="sei-btn sei-btn-secondary sei-btn-sm"
+                  style={{ padding: '2px 7px', fontSize: 11 }}
+                  onClick={() => handleListFolder()}
+                  disabled={listingLoading}
+                  title="Atualizar lista de arquivos"
+                >
+                  <RefreshCw size={11} />
+                </button>
+              )}
+            </div>
           </div>
 
           <div style={{ position: 'relative' }}>
@@ -823,65 +1134,78 @@ export function LogViewerSection() {
             ) : (
               filteredFiles.map((file) => {
                 const isSelected = selectedFile?.path === file.path;
+                const isChecked = Boolean(checkedPaths[file.path]);
                 return (
-                  <button
+                  <div
                     key={file.path}
-                    type="button"
                     onClick={() => {
                       setLiveTail(false);
+                      setRightTab('viewer');
                       loadLogInitial(file);
                     }}
                     style={{
                       width: '100%',
                       textAlign: 'left',
-                      border: `1px solid ${isSelected ? '#2563eb' : '#e2e8f0'}`,
-                      background: isSelected ? '#eff6ff' : '#ffffff',
+                      border: `1px solid ${isSelected ? '#2563eb' : isChecked ? '#93c5fd' : '#e2e8f0'}`,
+                      background: isSelected ? '#eff6ff' : isChecked ? '#f8fafc' : '#ffffff',
                       borderRadius: 6,
-                      padding: '8px 9px',
+                      padding: '7px 8px',
                       cursor: 'pointer',
                       display: 'flex',
-                      flexDirection: 'column',
-                      gap: 3,
+                      alignItems: 'flex-start',
+                      gap: 7,
                     }}
                     title={file.path}
                   >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                      <FileText size={13} color={isSelected ? '#1d4ed8' : '#64748b'} style={{ flexShrink: 0 }} />
-                      <span
+                    <input
+                      type="checkbox"
+                      checked={isChecked}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={(e) =>
+                        setCheckedPaths((prev) => ({ ...prev, [file.path]: e.target.checked }))
+                      }
+                      style={{ marginTop: 2, flexShrink: 0, cursor: 'pointer' }}
+                      aria-label={`Marcar ${file.name} para busca Grep`}
+                    />
+                    <div style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column', gap: 3 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
+                        <FileText size={13} color={isSelected ? '#1d4ed8' : '#64748b'} style={{ flexShrink: 0 }} />
+                        <span
+                          style={{
+                            fontFamily: 'monospace',
+                            fontSize: 12,
+                            fontWeight: 700,
+                            color: isSelected ? '#1e3a8a' : '#0f172a',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {file.name}
+                        </span>
+                      </div>
+                      <div
                         style={{
-                          fontFamily: 'monospace',
-                          fontSize: 12,
-                          fontWeight: 700,
-                          color: isSelected ? '#1e3a8a' : '#0f172a',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          fontSize: 10.5,
+                          color: '#64748b',
                         }}
                       >
-                        {file.name}
-                      </span>
+                        <span>{formatBytes(file.size)}</span>
+                        <span>
+                          {file.mtime
+                            ? new Date(file.mtime * 1000).toLocaleString('pt-BR', {
+                                day: '2-digit',
+                                month: '2-digit',
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })
+                            : '—'}
+                        </span>
+                      </div>
                     </div>
-                    <div
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        fontSize: 10.5,
-                        color: '#64748b',
-                      }}
-                    >
-                      <span>{formatBytes(file.size)}</span>
-                      <span>
-                        {file.mtime
-                          ? new Date(file.mtime * 1000).toLocaleString('pt-BR', {
-                              day: '2-digit',
-                              month: '2-digit',
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })
-                          : '—'}
-                      </span>
-                    </div>
-                  </button>
+                  </div>
                 );
               })
             )}
@@ -915,7 +1239,7 @@ export function LogViewerSection() {
           </form>
         </section>
 
-        {/* Painel Direito: Terminal de Visualização */}
+        {/* Painel Direito: Terminal de Visualização / Busca Grep */}
         <section
           className="sei-card"
           style={{
@@ -929,7 +1253,495 @@ export function LogViewerSection() {
             border: '1px solid #334155',
           }}
         >
-          {/* Barra superior do visualizador */}
+          {/* Abas do Painel Direito */}
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 6,
+              padding: '8px 14px',
+              background: '#00264d',
+              borderBottom: '1px solid #1e3a5f',
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => setRightTab('viewer')}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                padding: '5px 12px',
+                borderRadius: 6,
+                border: 'none',
+                cursor: 'pointer',
+                fontSize: 12.5,
+                fontWeight: 700,
+                background: rightTab === 'viewer' ? '#ffffff' : 'rgba(255,255,255,0.1)',
+                color: rightTab === 'viewer' ? '#003366' : '#e2e8f0',
+              }}
+            >
+              <ScrollText size={14} />
+              Visualizar / Tail
+            </button>
+            <button
+              type="button"
+              onClick={() => setRightTab('grep')}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                padding: '5px 12px',
+                borderRadius: 6,
+                border: 'none',
+                cursor: 'pointer',
+                fontSize: 12.5,
+                fontWeight: 700,
+                background: rightTab === 'grep' ? '#ffffff' : 'rgba(255,255,255,0.1)',
+                color: rightTab === 'grep' ? '#003366' : '#e2e8f0',
+              }}
+            >
+              <Search size={14} />
+              Busca (Grep)
+              {grepHasRun && (
+                <span
+                  style={{
+                    fontSize: 10.5,
+                    padding: '1px 6px',
+                    borderRadius: 999,
+                    background: rightTab === 'grep' ? '#dbeafe' : 'rgba(56, 189, 248, 0.25)',
+                    color: rightTab === 'grep' ? '#1e40af' : '#bae6fd',
+                  }}
+                >
+                  {totalGrepMatches}
+                </span>
+              )}
+            </button>
+          </div>
+
+          {rightTab === 'grep' ? (
+            <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+              {/* Formulário de Grep */}
+              <form
+                onSubmit={handleRunServerGrep}
+                style={{
+                  padding: '12px 14px',
+                  background: '#1e293b',
+                  borderBottom: '1px solid #334155',
+                  display: 'grid',
+                  gap: 10,
+                }}
+              >
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+                  <div style={{ flex: '1 1 280px', position: 'relative' }}>
+                    <Search
+                      size={14}
+                      style={{
+                        position: 'absolute',
+                        left: 10,
+                        top: '50%',
+                        transform: 'translateY(-50%)',
+                        color: '#94a3b8',
+                        pointerEvents: 'none',
+                      }}
+                    />
+                    <input
+                      className="sei-input"
+                      style={{
+                        paddingLeft: 30,
+                        fontFamily: 'monospace',
+                        fontSize: 12.5,
+                        background: '#0f172a',
+                        color: '#f8fafc',
+                        borderColor: '#475569',
+                      }}
+                      type="text"
+                      value={grepPattern}
+                      onChange={(e) => setGrepPattern(e.target.value)}
+                      placeholder={
+                        grepMode === 'wildcard'
+                          ? 'Ex.: Esse é o log [*]  (use * como curinga)'
+                          : 'Ex.: Esse é o log \\[[0-9]+\\]'
+                      }
+                    />
+                  </div>
+
+                  <div
+                    style={{
+                      display: 'inline-flex',
+                      background: '#0f172a',
+                      border: '1px solid #475569',
+                      borderRadius: 6,
+                      padding: 2,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setGrepMode('wildcard')}
+                      style={{
+                        border: 'none',
+                        borderRadius: 4,
+                        padding: '4px 9px',
+                        fontSize: 11.5,
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                        background: grepMode === 'wildcard' ? '#2563eb' : 'transparent',
+                        color: grepMode === 'wildcard' ? '#ffffff' : '#94a3b8',
+                      }}
+                    >
+                      Curinga (*)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setGrepMode('regex')}
+                      style={{
+                        border: 'none',
+                        borderRadius: 4,
+                        padding: '4px 9px',
+                        fontSize: 11.5,
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                        background: grepMode === 'regex' ? '#2563eb' : 'transparent',
+                        color: grepMode === 'regex' ? '#ffffff' : '#94a3b8',
+                      }}
+                    >
+                      Regex
+                    </button>
+                  </div>
+
+                  <button
+                    type="submit"
+                    className="sei-btn sei-btn-primary sei-btn-sm"
+                    disabled={grepLoading || !selectedAgentId || !grepPattern.trim()}
+                    style={{ height: 34 }}
+                  >
+                    {grepLoading ? (
+                      <Loader2 size={14} style={{ animation: 'spin 1s linear infinite' }} />
+                    ) : (
+                      <Search size={14} />
+                    )}
+                    {grepLoading ? 'Buscando...' : 'Executar Grep'}
+                  </button>
+                </div>
+
+                <div
+                  style={{
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    alignItems: 'center',
+                    gap: 10,
+                    fontSize: 11.5,
+                    color: '#cbd5e1',
+                  }}
+                >
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <span style={{ color: '#94a3b8', fontWeight: 600 }}>Escopo:</span>
+                    {(
+                      [
+                        { key: 'folder', label: 'Toda a pasta' },
+                        { key: 'checked', label: `Marcados (${checkedCount})` },
+                        { key: 'current', label: 'Arquivo atual' },
+                      ] as const
+                    ).map((sc) => (
+                      <button
+                        key={sc.key}
+                        type="button"
+                        onClick={() => setGrepScope(sc.key)}
+                        style={{
+                          border: `1px solid ${grepScope === sc.key ? '#38bdf8' : '#475569'}`,
+                          background: grepScope === sc.key ? 'rgba(56, 189, 248, 0.2)' : '#0f172a',
+                          color: grepScope === sc.key ? '#bae6fd' : '#cbd5e1',
+                          borderRadius: 5,
+                          padding: '3px 8px',
+                          fontSize: 11.5,
+                          fontWeight: 600,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        {sc.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {grepScope === 'folder' && (
+                    <input
+                      className="sei-input"
+                      style={{
+                        width: 155,
+                        padding: '3px 7px',
+                        fontSize: 11.5,
+                        fontFamily: 'monospace',
+                        background: '#0f172a',
+                        color: '#f8fafc',
+                        borderColor: '#475569',
+                      }}
+                      type="text"
+                      value={grepFileGlob}
+                      onChange={(e) => setGrepFileGlob(e.target.value)}
+                      placeholder="Filtro nome: gps*.log*"
+                      title="Opcional: filtrar nomes de arquivo na pasta (ex.: gps*.log*)"
+                    />
+                  )}
+
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={grepIgnoreCase}
+                      onChange={(e) => setGrepIgnoreCase(e.target.checked)}
+                    />
+                    Ignorar maiúsc. (-i)
+                  </label>
+
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={grepIncludeGz}
+                      onChange={(e) => setGrepIncludeGz(e.target.checked)}
+                    />
+                    Incluir .gz
+                  </label>
+
+                  <select
+                    className="sei-select"
+                    style={{
+                      width: 'auto',
+                      padding: '3px 6px',
+                      fontSize: 11,
+                      background: '#0f172a',
+                      color: '#e2e8f0',
+                      borderColor: '#475569',
+                    }}
+                    value={grepContextLines}
+                    onChange={(e) => setGrepContextLines(Number(e.target.value) || 0)}
+                    title="Linhas de contexto antes e depois (-C)"
+                  >
+                    <option value={0}>Contexto: 0 linhas</option>
+                    <option value={2}>Contexto: ±2 linhas</option>
+                    <option value={5}>Contexto: ±5 linhas</option>
+                  </select>
+
+                  <select
+                    className="sei-select"
+                    style={{
+                      width: 'auto',
+                      padding: '3px 6px',
+                      fontSize: 11,
+                      background: '#0f172a',
+                      color: '#e2e8f0',
+                      borderColor: '#475569',
+                    }}
+                    value={grepMaxResults}
+                    onChange={(e) => setGrepMaxResults(Number(e.target.value) || 500)}
+                    title="Limite máximo de linhas retornadas"
+                  >
+                    <option value={200}>Máx. 200 linhas</option>
+                    <option value={500}>Máx. 500 linhas</option>
+                    <option value={1000}>Máx. 1.000 linhas</option>
+                  </select>
+                </div>
+              </form>
+
+              {grepError && (
+                <div
+                  style={{
+                    padding: '8px 14px',
+                    background: 'rgba(220, 38, 38, 0.2)',
+                    borderBottom: '1px solid rgba(239, 68, 68, 0.35)',
+                    color: '#fca5a5',
+                    fontSize: 12,
+                  }}
+                >
+                  {grepError}
+                </div>
+              )}
+
+              {grepHasRun && (
+                <div
+                  style={{
+                    padding: '7px 14px',
+                    background: '#0b1120',
+                    borderBottom: '1px solid #1e293b',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    gap: 8,
+                    fontSize: 12,
+                    color: '#cbd5e1',
+                  }}
+                >
+                  <span>
+                    <strong>{totalGrepMatches}</strong> ocorrência(s) em{' '}
+                    <strong>{grepResults.length}</strong> arquivo(s)
+                    {grepTruncated && (
+                      <span style={{ color: '#fde68a', marginLeft: 8 }}>
+                        (limite de {grepMaxResults} linhas atingido — refine o padrão se precisar)
+                      </span>
+                    )}
+                  </span>
+                  {grepResults.length > 0 && (
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button
+                        type="button"
+                        className="sei-btn sei-btn-secondary sei-btn-sm"
+                        style={{ padding: '2px 8px', fontSize: 11 }}
+                        onClick={handleCopyGrepResults}
+                      >
+                        {grepCopied ? <Check size={12} /> : <Copy size={12} />}
+                        {grepCopied ? 'Copiado!' : 'Copiar'}
+                      </button>
+                      <button
+                        type="button"
+                        className="sei-btn sei-btn-secondary sei-btn-sm"
+                        style={{ padding: '2px 8px', fontSize: 11 }}
+                        onClick={handleDownloadGrepResults}
+                      >
+                        <Download size={12} />
+                        Baixar .txt
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Lista de Resultados do Grep */}
+              <div
+                style={{
+                  flex: 1,
+                  overflow: 'auto',
+                  padding: '12px 14px',
+                  fontFamily: 'Consolas, "Fira Code", ui-monospace, monospace',
+                  fontSize: 12,
+                  lineHeight: 1.55,
+                  color: '#e2e8f0',
+                }}
+              >
+                {grepLoading ? (
+                  <div style={{ color: '#94a3b8', padding: 20 }}>
+                    Executando grep no servidor...
+                  </div>
+                ) : !grepHasRun ? (
+                  <div style={{ color: '#64748b', padding: 24, textAlign: 'center', lineHeight: 1.6 }}>
+                    Digite um padrão acima (ex.: <code style={{ color: '#7dd3fc' }}>Esse é o log [*]</code>), escolha o escopo (<strong>Toda a pasta</strong>, <strong>Marcados</strong> ou <strong>Arquivo atual</strong>) e clique em <strong>Executar Grep</strong>.
+                  </div>
+                ) : grepResults.length === 0 ? (
+                  <div style={{ color: '#94a3b8', padding: 24, textAlign: 'center' }}>
+                    Nenhuma ocorrência encontrada para <code style={{ color: '#fde68a' }}>{grepPattern}</code>.
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                    {grepResults.map((grp) => {
+                      const matchCount = grp.matches.filter((m) => !m.isContext).length;
+                      return (
+                        <div
+                          key={grp.filePath}
+                          style={{
+                            border: '1px solid #334155',
+                            borderRadius: 8,
+                            overflow: 'hidden',
+                            background: '#0b1120',
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              gap: 8,
+                              padding: '7px 10px',
+                              background: '#1e293b',
+                              borderBottom: '1px solid #334155',
+                            }}
+                          >
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                              <FileText size={13} color="#38bdf8" style={{ flexShrink: 0 }} />
+                              <span
+                                style={{
+                                  fontWeight: 700,
+                                  color: '#7dd3fc',
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                }}
+                                title={grp.filePath}
+                              >
+                                {grp.filePath}
+                              </span>
+                              <span
+                                style={{
+                                  fontSize: 10.5,
+                                  padding: '1px 6px',
+                                  borderRadius: 999,
+                                  background: 'rgba(56, 189, 248, 0.18)',
+                                  color: '#bae6fd',
+                                  flexShrink: 0,
+                                }}
+                              >
+                                {matchCount} ocorrência(s)
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              className="sei-btn sei-btn-secondary sei-btn-sm"
+                              style={{ padding: '2px 8px', fontSize: 11, flexShrink: 0 }}
+                              onClick={() => {
+                                const name = grp.filePath.split('/').pop() || grp.filePath;
+                                const existing = files.find((f) => f.path === grp.filePath);
+                                setLiveTail(false);
+                                setRightTab('viewer');
+                                loadLogInitial(
+                                  existing ?? { path: grp.filePath, name, size: 0, mtime: 0 }
+                                );
+                              }}
+                            >
+                              Abrir no Viewer
+                            </button>
+                          </div>
+
+                          <div style={{ padding: '6px 10px', overflowX: 'auto' }}>
+                            {grp.matches.map((m, idx) => (
+                              <div
+                                key={idx}
+                                style={{
+                                  display: 'flex',
+                                  gap: 10,
+                                  opacity: m.isContext ? 0.65 : 1,
+                                  whiteSpace: 'pre',
+                                }}
+                              >
+                                <span
+                                  style={{
+                                    color: '#64748b',
+                                    minWidth: 52,
+                                    textAlign: 'right',
+                                    userSelect: 'none',
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  {m.lineNumber ? `L.${m.lineNumber}` : ''}
+                                </span>
+                                <span style={{ color: m.isContext ? '#94a3b8' : '#e2e8f0' }}>
+                                  {m.isContext
+                                    ? m.text
+                                    : renderGrepHighlightedText(
+                                        m.text,
+                                        grepLastRegex,
+                                        grepIgnoreCase
+                                      )}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* Barra superior do visualizador */}
           <div
             style={{
               padding: '10px 14px',
@@ -1277,6 +2089,8 @@ export function LogViewerSection() {
               })
             )}
           </div>
+            </>
+          )}
         </section>
       </div>
     </>
